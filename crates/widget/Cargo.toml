@@ -1,0 +1,18 @@
+[package]
+name = "smooth-life-widget"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "smooth-life-widget"
+path = "src/main.rs"
+
+[dependencies]
+smooth-life-core.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true

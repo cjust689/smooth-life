@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked --workspace
+      - name: Stage release binaries
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/smooth-life-widget.exe dist/
+          cp target/release/smooth-life.exe dist/
+      - name: Optional Windows Authenticode signing (when repo secrets are configured)
+        env:
+          CERT_B64: ${{ secrets.SIGNING_CERT_PFX_B64 }}
+          CERT_PASS: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_B64)) {
+            Write-Host "No SIGNING_CERT_PFX_B64 secret configured; skipping Authenticode signing (Sigstore provenance attestation still runs)."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found on runner" }
+          try {
+            & $signtool sign /f $pfx /p $env:CERT_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist\smooth-life-widget.exe dist\smooth-life.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfx
+          }
+      - name: Compute SHA256SUMS
+        shell: bash
+        run: |
+          (cd dist && sha256sum smooth-life-widget.exe smooth-life.exe > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+      - run: sha256sum --check --strict SHA256SUMS.txt
+        working-directory: dist
+      - name: Attest build provenance (Sigstore / GitHub)
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/smooth-life-widget.exe
+            dist/smooth-life.exe
+      - name: Publish GitHub Release
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/smooth-life-widget.exe \
+            dist/smooth-life.exe \
+            dist/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "Smooth Life ${GITHUB_REF_NAME}" \
+            --generate-notes

@@ -1,0 +1,91 @@
+<h1 align="center">Smooth Life</h1>
+<p align="center">A lightweight, standalone Windows 11 desktop widget &amp; CLI for daily habits, hydration, projects, to-dos, and follow-ups — built as an independent companion to <a href="https://github.com/fursonek/smooth">Smooth</a>.</p>
+
+> **Independent companion project:** Smooth Life is **not** a fork of Smooth and does not modify, replace, or bundle `smooth.exe`. It runs as its own native Windows 11 Rust app alongside official Smooth (or completely standalone), live-syncing Smooth's theme until Smooth introduces an official addon/plugin API.
+
+## Screenshots
+
+| Today (Dark · Smooth Accent Sync) | Today (Light) |
+| --- | --- |
+| ![Smooth Life Today tab in dark theme](docs/screenshots/today-dark.png) | ![Smooth Life Today tab in light theme](docs/screenshots/today-light.png) |
+
+| Active Projects &amp; Tasks | Settings &amp; Companion Guard |
+| --- | --- |
+| ![Smooth Life Projects and Tasks tab](docs/screenshots/tasks-dark.png) | ![Smooth Life Settings tab](docs/screenshots/settings-dark.png) |
+
+## Features
+
+- **Native Windows 11 Desktop Widget (`smooth-life-widget.exe`):**
+  - Pure native Rust + Direct2D + DirectWrite + DWM Acrylic glass (zero Electron / WebView2).
+  - Rests directly on the desktop behind open windows (`Desktop` layer, survives `Win+D`) or toggles to `Always on top`.
+  - Drag anywhere across monitors (position persists automatically); right-click or use the system tray icon for quick controls.
+- **Daily Routine &amp; Streaks (`Today` tab):**
+  - 1-click counters for **Water** (8 glasses) and **Meals** (3 meals) with segmented progress bars.
+  - Daily check cards for **Meds**, **Vitamins**, **Workout**, **Go outside**, and **Go for a walk** (fully customizable via CLI) with per-habit streak badges.
+  - Interactive **7-day streak** bar chart (click any past day to review or backfill) + compact **Up next** preview strip.
+- **Projects, Tasks &amp; Follow-ups (`Tasks` &amp; `Follow-ups` tabs):**
+  - Active projects with 1-click jump links for **web PRs/issues (`https://`)**, **editors (`vscode://`, `cursor://`, `windsurf://`, `zed://`)**, **local folders**, **app URIs (`obsidian://`, `notion://`, `linear://`)**, and **T3 Code threads**.
+  - Smooth hold-then-collapse transition when closing an active project (click during the 1.6 s hold window to undo before it drops into *Show closed*).
+  - Inline quick-add (`p: Project - Next (url)`, `f: Who - topic (email)`, `!urgent #project @tomorrow`), 1-click `mailto:` / link launch, and 1-day snooze.
+- **Live Smooth Companion Integration &amp; Upgrade Safety:**
+  - Automatically reads `%LOCALAPPDATA%\Smooth\config.toml` (read-only) to mirror your Smooth dark/light mode, accent color, tint, corner radius, and font live.
+  - **Smooth compatibility guard:** Checks the installed Smooth version against the tested series (`<= 0.7.x`). If Smooth upgrades ahead of Smooth Life:
+    - **Safe fallback (default):** Stops reading Smooth's config, falls back cleanly to standalone theming, and displays a subtle dismissible banner with 1-click update check so your habits &amp; tasks never break.
+    - **Strict pause (opt-in):** Cleanly pauses the widget with a notice and 1-click *Check for updates* / *Resume standalone* buttons until a matching Smooth Life release ships.
+  - **Built-in GitHub auto-updater:** Checks `cjust689/smooth-life` releases, verifies downloads against `SHA256SUMS.txt` using Windows CNG SHA-256, and swaps binaries atomically.
+- **Universal CLI &amp; Coding-Agent Bridge (`smooth-life.exe`):**
+  - Works with **T3 Code, VS Code, Claude Code, Codex, Cursor, Antigravity**, or any script/terminal.
+  - Shares `%LOCALAPPDATA%\Smooth\life.json` (when Smooth is installed) or `%LOCALAPPDATA%\SmoothLife\life.json` (standalone), live-reloaded automatically (~250 ms).
+  - Includes a ready-to-use agent skill in [`skills/smooth-life/SKILL.md`](skills/smooth-life/SKILL.md).
+
+## Quick Start
+
+### Build from source (Windows 11 + Rust 1.85+)
+
+```powershell
+cargo build --release --workspace
+.\target\release\smooth-life-widget.exe --install
+```
+
+`--install` copies `smooth-life-widget.exe` and `smooth-life.exe` into `%LOCALAPPDATA%\Programs\SmoothLife\` and launches the desktop widget.
+
+### CLI Examples
+
+```powershell
+smooth-life status
+smooth-life compat
+smooth-life water +1
+smooth-life meal +1
+smooth-life check meds on
+smooth-life project add "Website Redesign" --next "Ship header" --link "vscode://file/C:/Projects/site"
+smooth-life task add "Verify light theme contrast" --project p1 --due today --high --source vscode
+smooth-life followup add "Alex Rivera" "Confirm appointment" --contact "alex@example.com" --due today
+```
+
+### Widget Flags
+
+```powershell
+smooth-life-widget.exe                 # Start the desktop companion widget
+smooth-life-widget.exe --install       # Install to %LOCALAPPDATA%\Programs\SmoothLife and start
+smooth-life-widget.exe --update        # Check GitHub releases and self-update if newer
+smooth-life-widget.exe --quit          # Quit a running instance cleanly
+smooth-life-widget.exe --version       # Print version
+smooth-life-widget.exe --render today out.png scale=1.5   # Render synthetic screenshot
+```
+
+## Verification &amp; Code Signing
+
+- **GitHub Build Provenance Attestation (Sigstore):** Every tagged release is cryptographically attested in CI via `actions/attest`. Verify any downloaded binary with:
+  ```powershell
+  gh attestation verify smooth-life-widget.exe -R cjust689/smooth-life
+  ```
+- **SHA-256 Auto-Update Verification:** `smooth-life-widget.exe --update` verifies every download against the release's `SHA256SUMS.txt` using Windows CNG before replacing binaries.
+- **Windows Authenticode Signing:** The release workflow supports automatic `signtool.exe` SHA-256 + RFC 3161 timestamp signing whenever `SIGNING_CERT_PFX_B64` and `SIGNING_CERT_PASSWORD` repository secrets are configured (or can be connected to [Azure Trusted Signing](https://azure.microsoft.com/en-us/products/trusted-signing) / [SignPath Foundation](https://signpath.org/) for free open-source Authenticode signing to clear Windows SmartScreen warnings).
+
+## Roadmap &amp; Smooth Addon API
+
+Smooth Life is designed to stay cleanly decoupled from Smooth's internals. If [Smooth](https://github.com/fursonek/smooth) introduces a public addon/plugin API in the future, Smooth Life's `smooth-life-core` crate and `life.json` schema are structured to plug straight into it with zero data migration.
+
+## License
+
+[MIT](LICENSE) — written from scratch as an independent companion to [Smooth](https://github.com/fursonek/smooth).
