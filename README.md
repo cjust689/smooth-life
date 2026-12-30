@@ -75,12 +75,12 @@ smooth-life-widget.exe --render today out.png scale=1.5   # Render synthetic scr
 
 ## Verification &amp; Code Signing
 
-- **GitHub Build Provenance Attestation (Sigstore):** Every tagged release is cryptographically attested in CI via `actions/attest`. Verify any downloaded binary with:
+- **Windows Authenticode Signing (Microsoft Artifact Signing):** Every tagged release (`v0.1.1+`) is signed in CI via Microsoft Artifact Signing (GitHub OIDC, zero long-lived keys, SHA-256 + RFC 3161 Microsoft timestamp) and verified with `signtool verify /pa /tw` before publishing.
+- **GitHub Build Provenance Attestation (Sigstore):** Every tagged release is also cryptographically attested in CI via `actions/attest`. Verify any downloaded binary with:
   ```powershell
   gh attestation verify smooth-life-widget.exe -R cjust689/smooth-life
   ```
 - **SHA-256 Auto-Update Verification:** `smooth-life-widget.exe --update` verifies every download against the release's `SHA256SUMS.txt` using Windows CNG before replacing binaries.
-- **Windows Authenticode Signing:** The release workflow supports automatic `signtool.exe` SHA-256 + RFC 3161 timestamp signing whenever `SIGNING_CERT_PFX_B64` and `SIGNING_CERT_PASSWORD` repository secrets are configured (or can be connected to [Azure Trusted Signing](https://azure.microsoft.com/en-us/products/trusted-signing) / [SignPath Foundation](https://signpath.org/) for free open-source Authenticode signing to clear Windows SmartScreen warnings).
 
 ## Roadmap &amp; Smooth Addon API
 

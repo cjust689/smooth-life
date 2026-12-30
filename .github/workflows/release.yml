@@ -8,9 +8,11 @@ permissions: {}
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2025
+    environment: windows-signing
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,25 +26,77 @@ jobs:
           mkdir -p dist
           cp target/release/smooth-life-widget.exe dist/
           cp target/release/smooth-life.exe dist/
-      - name: Optional Windows Authenticode signing (when repo secrets are configured)
+      - name: Prepare Microsoft Artifact Signing client
         env:
-          CERT_B64: ${{ secrets.SIGNING_CERT_PFX_B64 }}
-          CERT_PASS: ${{ secrets.SIGNING_CERT_PASSWORD }}
+          ENDPOINT: ${{ secrets.SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ secrets.SIGNING_ACCOUNT }}
+          PROFILE: ${{ secrets.SIGNING_PROFILE }}
         shell: pwsh
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:CERT_B64)) {
-            Write-Host "No SIGNING_CERT_PFX_B64 secret configured; skipping Authenticode signing (Sigstore provenance attestation still runs)."
-            exit 0
+          if ([string]::IsNullOrWhiteSpace($env:ENDPOINT) -or
+              [string]::IsNullOrWhiteSpace($env:ACCOUNT) -or
+              [string]::IsNullOrWhiteSpace($env:PROFILE)) {
+            throw 'Missing Azure Artifact Signing configuration in windows-signing environment'
           }
-          $pfx = Join-Path $env:RUNNER_TEMP "signing.pfx"
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $signtool) { throw "signtool.exe not found on runner" }
-          try {
-            & $signtool sign /f $pfx /p $env:CERT_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 dist\smooth-life-widget.exe dist\smooth-life.exe
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Remove-Item -Force -ErrorAction SilentlyContinue $pfx
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1
+          if (-not $sdk) { throw 'Missing Windows SDK signtool.exe' }
+          $dir = Join-Path $env:RUNNER_TEMP 'signing'
+          $zip = "$dir.zip"
+          Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.artifactsigning.client/1.0.151/microsoft.artifactsigning.client.1.0.151.nupkg' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '35375A4BC4E1102DA729FC3D8D9925F774C3BAAE6B8B7FF6398D948CA9AB0D8A') {
+            throw 'Unexpected Microsoft.ArtifactSigning.Client digest'
+          }
+          Expand-Archive $zip $dir -Force
+          @{
+            Endpoint = $env:ENDPOINT
+            CodeSigningAccountName = $env:ACCOUNT
+            CertificateProfileName = $env:PROFILE
+            ExcludeCredentials = @(
+              'EnvironmentCredential',
+              'ManagedIdentityCredential',
+              'WorkloadIdentityCredential',
+              'SharedTokenCacheCredential',
+              'VisualStudioCredential',
+              'VisualStudioCodeCredential',
+              'AzurePowerShellCredential',
+              'AzureDeveloperCliCredential',
+              'InteractiveBrowserCredential'
+            )
+          } | ConvertTo-Json | Set-Content (Join-Path $dir 'metadata.json')
+          "SIGNTOOL=$($sdk.FullName)" >> $env:GITHUB_ENV
+          "SIGNING_CLIENT=$(Join-Path $dir 'bin\x64\Azure.CodeSigning.Dlib.dll')" >> $env:GITHUB_ENV
+          "SIGNING_METADATA=$(Join-Path $dir 'metadata.json')" >> $env:GITHUB_ENV
+      - name: Azure OIDC login
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2.3.2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign and verify release binaries
+        env:
+          PUBLISHER: ${{ secrets.SIGNING_PUBLISHER }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:PUBLISHER)) {
+            throw 'Missing SIGNING_PUBLISHER in windows-signing environment'
+          }
+          $targets = @(
+            @{ Path = 'dist/smooth-life-widget.exe'; Desc = 'Smooth Life' },
+            @{ Path = 'dist/smooth-life.exe'; Desc = 'Smooth Life CLI' }
+          )
+          foreach ($t in $targets) {
+            $exe = (Resolve-Path $t.Path).Path
+            & $env:SIGNTOOL sign /fd SHA256 /tr http://timestamp.acs.microsoft.com /td SHA256 /d $t.Desc /dlib $env:SIGNING_CLIENT /dmdf $env:SIGNING_METADATA $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for $exe" }
+            & $env:SIGNTOOL verify /pa /tw $exe
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed for $exe" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $exe
+            if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate -or
+                $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne $env:PUBLISHER) {
+              throw "Invalid Authenticode signature, timestamp, or publisher for $exe (status=$($sig.Status))"
+            }
           }
       - name: Compute SHA256SUMS
         shell: bash
