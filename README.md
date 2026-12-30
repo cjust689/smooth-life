@@ -62,6 +62,14 @@ smooth-life task add "Verify light theme contrast" --project p1 --due today --hi
 smooth-life followup add "Alex Rivera" "Confirm appointment" --contact "alex@example.com" --due today
 ```
 
+### T3 Code (`t3.codes`) &amp; Coding-Agent Sync
+
+Smooth Life connects to [T3 Code](https://t3.codes) and any shell-capable coding agent (VS Code, Claude Code, Codex, Cursor, Antigravity) through the `smooth-life` CLI, the bundled [`skills/smooth-life/SKILL.md`](skills/smooth-life/SKILL.md) skill, and live `life.json` file watching:
+
+1. Put `smooth-life.exe` on your `PATH` and drop [`skills/smooth-life/SKILL.md`](skills/smooth-life/SKILL.md) into your agent's skills directory.
+2. Any project added with `--thread <threadId>` gets a **1-click `t3code://` jump button** (automatically resolved against `%USERPROFILE%\.t3\userdata\environment-id`) alongside generic `--link` buttons (`https://`, `vscode://`, `cursor://`, `obsidian://`, or local folders).
+3. **Optional automatic T3 sync:** Add an hourly scheduled task in T3 Code that scans your unsettled threads and runs `smooth-life project` / `smooth-life task` / `smooth-life followup` commands so active agent work stays surfaced on your desktop without digging through past conversations.
+
 ### Widget Flags
 
 ```powershell
