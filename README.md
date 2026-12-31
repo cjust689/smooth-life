@@ -24,9 +24,9 @@
   - Daily check cards for **Meds**, **Vitamins**, **Workout**, **Go outside**, and **Go for a walk** (fully customizable via CLI) with per-habit streak badges.
   - Interactive **7-day streak** bar chart (click any past day to review or backfill) + compact **Up next** preview strip.
 - **Projects, Tasks &amp; Follow-ups (`Tasks` &amp; `Follow-ups` tabs):**
-  - Active projects with 1-click jump links for **web PRs/issues (`https://`)**, **editors (`vscode://`, `cursor://`, `windsurf://`, `zed://`)**, **local folders**, **app URIs (`obsidian://`, `notion://`, `linear://`)**, and **T3 Code threads**.
+  - Active projects and tasks with 1-click jump links for **web PRs/issues (`https://`)**, **editors (`vscode://`, `cursor://`, `windsurf://`, `zed://`)**, **local folders**, **app URIs (`obsidian://`, `notion://`, `linear://`)**, and **T3 Code threads** (tasks also inherit their linked project's jump target automatically and show full-text hover tooltips when truncated).
   - Smooth hold-then-collapse transition when closing an active project (click during the 1.6 s hold window to undo before it drops into *Show closed*).
-  - Inline quick-add (`p: Project - Next (url)`, `f: Who - topic (email)`, `!urgent #project @tomorrow`), 1-click `mailto:` / link launch, and 1-day snooze.
+  - Inline quick-add (`p: Project - Next (url)`, `f: Who - topic (email)`, `!urgent #project @tomorrow (url)`), 1-click `mailto:` / link launch, and 1-day snooze.
 - **Live Smooth Companion Integration &amp; Upgrade Safety:**
   - Automatically reads `%LOCALAPPDATA%\Smooth\config.toml` (read-only) to mirror your Smooth dark/light mode, accent color, tint, corner radius, and font live.
   - **Smooth compatibility guard:** Checks the installed Smooth version against the tested series (`<= 0.7.x`). If Smooth upgrades ahead of Smooth Life:
@@ -58,7 +58,7 @@ smooth-life water +1
 smooth-life meal +1
 smooth-life check meds on
 smooth-life project add "Website Redesign" --next "Ship header" --link "vscode://file/C:/Projects/site"
-smooth-life task add "Verify light theme contrast" --project p1 --due today --high --source vscode
+smooth-life task add "Verify light theme contrast" --project p1 --due today --high --source vscode --link "https://github.com/org/site/pull/18"
 smooth-life followup add "Alex Rivera" "Confirm appointment" --contact "alex@example.com" --due today
 ```
 
@@ -67,7 +67,7 @@ smooth-life followup add "Alex Rivera" "Confirm appointment" --contact "alex@exa
 Smooth Life connects to [T3 Code](https://t3.codes) and any shell-capable coding agent (VS Code, Claude Code, Codex, Cursor, Antigravity) through the `smooth-life` CLI, the bundled [`skills/smooth-life/SKILL.md`](skills/smooth-life/SKILL.md) skill, and live `life.json` file watching:
 
 1. Put `smooth-life.exe` on your `PATH` and drop [`skills/smooth-life/SKILL.md`](skills/smooth-life/SKILL.md) into your agent's skills directory.
-2. Any project added with `--thread <threadId>` gets a **1-click `t3code://` jump button** (automatically resolved against `%USERPROFILE%\.t3\userdata\environment-id`) alongside generic `--link` buttons (`https://`, `vscode://`, `cursor://`, `obsidian://`, or local folders).
+2. Any project or task added with `--thread <threadId>` gets a **1-click `t3code://` jump button** (automatically resolved against `%USERPROFILE%\.t3\userdata\environment-id`) alongside generic `--link` buttons (`https://`, `vscode://`, `cursor://`, `obsidian://`, or local folders). Tasks linked via `--project <id>` also inherit their project's jump button automatically.
 3. **Optional automatic T3 sync:** Add an hourly scheduled task in T3 Code that scans your unsettled threads and runs `smooth-life project` / `smooth-life task` / `smooth-life followup` commands so active agent work stays surfaced on your desktop without digging through past conversations.
 
 ### Widget Flags

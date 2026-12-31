@@ -30,9 +30,9 @@ smooth-life project update p1 --next "Merge after CI green" --status waiting
 smooth-life project close p1
 smooth-life project list --all --json
 
-# To-dos
-smooth-life task add "Review release notes" --project p1 --due tomorrow --high --source vscode
-smooth-life task update t1 --due today --high
+# To-dos (attach --link and/or --thread for 1-click jump buttons back to the source)
+smooth-life task add "Review release notes" --project p1 --due tomorrow --high --source vscode --link "https://github.com/org/site/pull/18"
+smooth-life task update t1 --due today --high --link "https://..." --thread "<thread-id>"
 smooth-life task done t1
 smooth-life task list --all --json
 
@@ -51,4 +51,4 @@ smooth-life habit add stretch "Stretch" --group move --icon workout
 
 - Prefer the `smooth-life` CLI over editing `life.json` directly so writes stay atomic and schema-safe.
 - Pass `--source <tool>` (e.g. `t3`, `vscode`, `claude`, `codex`, `cursor`) when adding tasks or follow-ups so the widget displays the origin badge.
-- Pass `--link <url|uri|path>` for 1-click jump buttons to PRs, VS Code/Cursor workspaces, Obsidian notes, or local folders, and `--thread <threadId>` when linking a T3 Code thread.
+- Pass `--link <url|uri|path>` on projects and tasks for 1-click jump buttons to PRs, VS Code/Cursor workspaces, Obsidian notes, or local folders, and `--thread <threadId>` whenever creating a project or task from a T3 Code thread so the user can always jump straight back to its origin.

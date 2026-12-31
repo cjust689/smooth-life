@@ -208,6 +208,16 @@ pub enum Priority {
     High,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TaskPatch<'a> {
+    pub text: Option<&'a str>,
+    pub project: Option<Option<&'a str>>,
+    pub due: Option<Option<&'a str>>,
+    pub priority: Option<Priority>,
+    pub t3_thread_id: Option<Option<&'a str>>,
+    pub link: Option<Option<&'a str>>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LifeTask {
@@ -221,9 +231,19 @@ pub struct LifeTask {
     pub priority: Priority,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub t3_thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
     pub created_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<i64>,
+}
+
+impl LifeTask {
+    pub fn link_target(&self) -> Option<(&str, LinkKind)> {
+        self.link.as_deref().and_then(classify_link)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -650,8 +670,42 @@ impl LifeData {
         self.add_task(trimmed, today, now, source).map(Added::Task)
     }
 
+    /// Finds the linked `Project` for a task by id or name (case-insensitive).
+    pub fn task_project(&self, task: &LifeTask) -> Option<&Project> {
+        let key = task.project.as_deref()?;
+        self.projects
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(key) || p.name.eq_ignore_ascii_case(key))
+    }
+
+    /// Resolves the T3 Code thread id for a task: its own `t3_thread_id` first, falling back to its linked project's thread.
+    pub fn task_thread_id<'a>(&'a self, task: &'a LifeTask) -> Option<&'a str> {
+        task.t3_thread_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.task_project(task)
+                    .and_then(|p| p.t3_thread_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    /// Resolves the launchable link for a task: its own `link` first, falling back to its linked project's link
+    /// only when no T3 thread is attached (so non-T3 workspace/PR projects still provide a 1-click jump).
+    pub fn task_link_target<'a>(&'a self, task: &'a LifeTask) -> Option<(&'a str, LinkKind)> {
+        task.link_target().or_else(|| {
+            if self.task_thread_id(task).is_some() {
+                None
+            } else {
+                self.task_project(task).and_then(Project::link_target)
+            }
+        })
+    }
+
     pub fn add_task(&mut self, raw: &str, today: Date, now: i64, source: &str) -> Option<String> {
-        let (text, priority, project, due) = parse_task(raw, today, &self.projects);
+        let (text, priority, project, due, link) = parse_task(raw, today, &self.projects);
         if text.is_empty() {
             return None;
         }
@@ -664,18 +718,23 @@ impl LifeData {
             due,
             priority,
             source: source.into(),
+            t3_thread_id: None,
+            link,
             created_at: now,
             completed_at: None,
         });
         Some(id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_task_parts(
         &mut self,
         text: &str,
         project: Option<String>,
         due: Option<String>,
         priority: Priority,
+        t3_thread_id: Option<String>,
+        link: Option<String>,
         now: i64,
         source: &str,
     ) -> Option<String> {
@@ -694,6 +753,10 @@ impl LifeData {
             due: due.and_then(|d| normalize_due(&d, Date::of(now))),
             priority,
             source: source.into(),
+            t3_thread_id: t3_thread_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            link: link.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             created_at: now,
             completed_at: None,
         });
@@ -710,15 +773,7 @@ impl LifeData {
         Some(t.done)
     }
 
-    pub fn update_task(
-        &mut self,
-        id: &str,
-        text: Option<&str>,
-        project: Option<Option<&str>>,
-        due: Option<Option<&str>>,
-        priority: Option<Priority>,
-        today: Date,
-    ) -> bool {
+    pub fn update_task(&mut self, id: &str, patch: TaskPatch<'_>, today: Date) -> bool {
         let Some(t) = self
             .tasks
             .iter_mut()
@@ -726,17 +781,29 @@ impl LifeData {
         else {
             return false;
         };
-        if let Some(s) = text.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(s) = patch.text.map(str::trim).filter(|s| !s.is_empty()) {
             t.text = s.into();
         }
-        if let Some(p) = project {
+        if let Some(p) = patch.project {
             t.project = p.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
         }
-        if let Some(d) = due {
+        if let Some(d) = patch.due {
             t.due = d.and_then(|raw| normalize_due(raw, today));
         }
-        if let Some(pri) = priority {
+        if let Some(pri) = patch.priority {
             t.priority = pri;
+        }
+        if let Some(thread) = patch.t3_thread_id {
+            t.t3_thread_id = thread
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+        }
+        if let Some(url) = patch.link {
+            t.link = url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
         }
         true
     }
@@ -1105,12 +1172,19 @@ fn parse_task(
     raw: &str,
     today: Date,
     projects: &[Project],
-) -> (String, Priority, Option<String>, Option<String>) {
+) -> (
+    String,
+    Priority,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    let (clean, link) = extract_project_link(raw);
     let mut priority = Priority::Normal;
     let mut project = None;
     let mut due = None;
     let mut words = vec![];
-    for tok in raw.split_whitespace() {
+    for tok in clean.split_whitespace() {
         if tok == "!" {
             priority = Priority::High;
             continue;
@@ -1143,7 +1217,13 @@ fn parse_task(
         }
         words.push(tok);
     }
-    (words.join(" ").trim().to_string(), priority, project, due)
+    (
+        words.join(" ").trim().to_string(),
+        priority,
+        project,
+        due,
+        link,
+    )
 }
 
 fn parse_followup(raw: &str, today: Date) -> (String, String, String, Option<String>) {
@@ -1273,9 +1353,13 @@ pub fn demo_data(now: i64) -> LifeData {
         Some("vscode://file/C:/Projects/notes".into()),
         now - 3600,
     );
-    life.add_task(
-        "!Review contrast in dark & light themes #p1 @today",
-        day,
+    life.add_task_parts(
+        "Review contrast in dark & light themes",
+        Some("p1".into()),
+        Some("today".into()),
+        Priority::High,
+        Some("t3-demo-1".into()),
+        Some("https://github.com/example/site/pull/18".into()),
         now - 600,
         "agent",
     );
@@ -1349,6 +1433,41 @@ mod tests {
         assert_eq!(life.tasks[0].text, "Review PR #12 notes");
         assert_eq!(life.tasks[0].project.as_deref(), Some("p1"));
         assert_eq!(life.tasks[0].due.as_deref(), Some("2026-12-31"));
+        // Project p1 has only a link (no T3 thread), so linked tasks inherit the editor jump link.
+        assert_eq!(life.task_thread_id(&life.tasks[0]), None);
+        assert_eq!(
+            life.task_link_target(&life.tasks[0]),
+            Some(("vscode://file/C:/work/site", LinkKind::Editor))
+        );
+
+        assert!(life.update_task(
+            "t1",
+            TaskPatch {
+                t3_thread_id: Some(Some("thr-12")),
+                link: Some(Some("https://github.com/org/site/pull/12")),
+                ..Default::default()
+            },
+            today
+        ));
+        assert_eq!(life.task_thread_id(&life.tasks[0]), Some("thr-12"));
+        assert_eq!(
+            life.task_link_target(&life.tasks[0]),
+            Some(("https://github.com/org/site/pull/12", LinkKind::Web))
+        );
+
+        // Standalone inline quick-add extracts an optional (url) link cleanly.
+        let t_url = life.quick_add(
+            "!Check deploy logs (https://github.com/org/site/actions) @today",
+            today,
+            now,
+            "user",
+        );
+        assert_eq!(t_url, Some(Added::Task("t2".into())));
+        assert_eq!(life.tasks[1].text, "Check deploy logs");
+        assert_eq!(
+            life.tasks[1].link_target(),
+            Some(("https://github.com/org/site/actions", LinkKind::Web))
+        );
 
         let fid = life.quick_add(
             "f: Alex - Confirm schedule (alex@example.com) @today",

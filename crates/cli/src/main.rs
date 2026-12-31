@@ -4,7 +4,7 @@
 use smooth_life_core::compat::{SemVer, SmoothCompat, TESTED_SMOOTH_MAX};
 use smooth_life_core::date::Date;
 use smooth_life_core::life::{
-    DueState, HabitDef, HabitGroup, LifeData, Priority, ProjectPatch, ProjectStatus,
+    DueState, HabitDef, HabitGroup, LifeData, Priority, ProjectPatch, ProjectStatus, TaskPatch,
 };
 use smooth_life_core::theme::Palette;
 use std::path::{Path, PathBuf};
@@ -25,8 +25,8 @@ Usage:
   smooth-life habit target <id> <n>
   smooth-life habit remove <id>
   smooth-life task list [--all] [--json]
-  smooth-life task add <text> [--project <id>] [--due <YYYY-MM-DD|today|tomorrow|+Nd>] [--high] [--source <tag>]
-  smooth-life task update <id> [--text <text>] [--project <id|none>] [--due <YYYY-MM-DD|today|tomorrow|+Nd|none>] [--high|--normal]
+  smooth-life task add <text> [--project <id>] [--due <YYYY-MM-DD|today|tomorrow|+Nd>] [--high] [--source <tag>] [--link <url|uri|path>] [--thread <t3-thread-id>]
+  smooth-life task update <id> [--text <text>] [--project <id|none>] [--due <YYYY-MM-DD|today|tomorrow|+Nd|none>] [--high|--normal] [--link <url|uri|path|none>] [--thread <t3-thread-id|none>]
   smooth-life task done <id>
   smooth-life task reopen <id>
   smooth-life task rm <id>
@@ -513,16 +513,27 @@ fn run_task(path: &Path, args: &[String], today: Date, now: i64) -> Result<(), S
         "add" => {
             let project = flag_val(rest, "--project");
             let due = flag_val(rest, "--due");
+            let thread = flag_val(rest, "--thread");
+            let link = flag_val(rest, "--link");
             let priority = if has_flag(rest, "--high") {
                 Priority::High
             } else {
                 Priority::Normal
             };
             let source = flag_val(rest, "--source").unwrap_or_else(|| "agent".into());
-            let text =
-                positionals(rest, &["--project", "--due", "--source"], &["--high"]).join(" ");
-            let id = if project.is_some() || due.is_some() || priority == Priority::High {
-                data.add_task_parts(&text, project, due, priority, now, &source)
+            let text = positionals(
+                rest,
+                &["--project", "--due", "--source", "--thread", "--link"],
+                &["--high"],
+            )
+            .join(" ");
+            let id = if project.is_some()
+                || due.is_some()
+                || priority == Priority::High
+                || thread.is_some()
+                || link.is_some()
+            {
+                data.add_task_parts(&text, project, due, priority, thread, link, now, &source)
             } else {
                 data.add_task(&text, today, now, &source)
             }
@@ -532,11 +543,13 @@ fn run_task(path: &Path, args: &[String], today: Date, now: i64) -> Result<(), S
             Ok(())
         }
         "update" => {
-            let id = rest.first().ok_or("usage: smooth-life task update <id> [--text T] [--project ID|none] [--due D|none] [--high|--normal]")?;
+            let id = rest.first().ok_or("usage: smooth-life task update <id> [--text T] [--project ID|none] [--due D|none] [--high|--normal] [--link U|none] [--thread ID|none]")?;
             let flags = &rest[1..];
             let text = flag_val(flags, "--text");
             let project = flag_val(flags, "--project");
             let due = flag_val(flags, "--due");
+            let thread = flag_val(flags, "--thread");
+            let link = flag_val(flags, "--link");
             let priority = if has_flag(flags, "--high") {
                 Some(Priority::High)
             } else if has_flag(flags, "--normal") {
@@ -550,7 +563,21 @@ fn run_task(path: &Path, args: &[String], today: Date, now: i64) -> Result<(), S
             let due_opt = due
                 .as_deref()
                 .map(|s| (!s.eq_ignore_ascii_case("none")).then_some(s));
-            if !data.update_task(id, text.as_deref(), proj_opt, due_opt, priority, today) {
+            let thread_opt = thread
+                .as_deref()
+                .map(|s| (!s.eq_ignore_ascii_case("none")).then_some(s));
+            let link_opt = link
+                .as_deref()
+                .map(|s| (!s.eq_ignore_ascii_case("none")).then_some(s));
+            let patch = TaskPatch {
+                text: text.as_deref(),
+                project: proj_opt,
+                due: due_opt,
+                priority,
+                t3_thread_id: thread_opt,
+                link: link_opt,
+            };
+            if !data.update_task(id, patch, today) {
                 return Err(format!("task '{id}' not found"));
             }
             save_life(path, &data)?;

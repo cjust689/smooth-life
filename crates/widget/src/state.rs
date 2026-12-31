@@ -142,6 +142,7 @@ pub enum Action {
 pub struct HitBox {
     pub rect: RectF,
     pub action: Action,
+    pub tip: Option<String>,
 }
 
 pub struct WidgetState {

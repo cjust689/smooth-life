@@ -135,6 +135,15 @@ fn project_row_h(st: &WidgetState, p: &Project) -> f32 {
     }
 }
 
+fn link_glyph(kind: LinkKind) -> char {
+    match kind {
+        LinkKind::Web => glyph::GLOBE,
+        LinkKind::Editor => glyph::CODE,
+        LinkKind::Folder => glyph::FOLDER,
+        LinkKind::App => glyph::LINK,
+    }
+}
+
 fn task_has_meta(t: &LifeTask) -> bool {
     t.project.is_some() || t.due.is_some() || (!t.source.is_empty() && !t.done)
 }
@@ -450,6 +459,17 @@ impl<'a> Draw<'a> {
     }
 
     fn spot(&mut self, r: RectF, radius: f32, action: Action, hover_fill: bool) -> bool {
+        self.spot_tip(r, radius, action, hover_fill, None)
+    }
+
+    fn spot_tip(
+        &mut self,
+        r: RectF,
+        radius: f32,
+        action: Action,
+        hover_fill: bool,
+        tip: Option<String>,
+    ) -> bool {
         let screen_r = RectF::new(r.x, r.y - self.hit_scroll_y, r.w, r.h);
         if let Some(clip) = self.clip_rect {
             if screen_r.bottom() <= clip.y || screen_r.y >= clip.bottom() {
@@ -464,12 +484,25 @@ impl<'a> Draw<'a> {
         self.hits.push(HitBox {
             rect: screen_r,
             action,
+            tip,
         });
         hovered
     }
 
     fn icon_button(&mut self, r: RectF, ch: char, size: f32, col: Rgba, action: Action) {
-        let hov = self.spot(r, r.h * 0.5, action, true);
+        self.icon_button_tip(r, ch, size, col, action, None);
+    }
+
+    fn icon_button_tip(
+        &mut self,
+        r: RectF,
+        ch: char,
+        size: f32,
+        col: Rgba,
+        action: Action,
+        tip: Option<String>,
+    ) {
+        let hov = self.spot_tip(r, r.h * 0.5, action, true, tip);
         self.draw_icon(ch, r, size, if hov { self.st.palette.text } else { col });
     }
 
@@ -847,6 +880,41 @@ pub fn paint_panel(
             1.75,
             c.faint.alpha(0.35),
         );
+    }
+
+    // Floating hover tooltip for jump links and truncated task labels.
+    if !opaque_backdrop {
+        if let Some((anchor, tip_text)) = st
+            .hover_idx
+            .and_then(|i| d.hits.get(i))
+            .and_then(|h| h.tip.as_deref().map(|t| (h.rect, t.to_string())))
+        {
+            let max_w = (bounds.w - 24.0).max(120.0);
+            let tw = (d.measure(&tip_text, 11.5, false) + 18.0).clamp(48.0, max_w);
+            let th = 26.0;
+            let tx = (anchor.cx() - tw * 0.5).clamp(bounds.x + 12.0, bounds.right() - 12.0 - tw);
+            let ty = if anchor.y - th - 6.0 >= bounds.y + 8.0 {
+                anchor.y - th - 6.0
+            } else {
+                (anchor.bottom() + 6.0).min(bounds.bottom() - th - 8.0)
+            };
+            let tr = RectF::new(tx, ty, tw, th);
+            let bg = if c.dark {
+                Rgba::rgb(0x16181F).alpha(0.96)
+            } else {
+                Rgba::rgb(0xFFFFFF).alpha(0.97)
+            };
+            d.fill_rr(tr, 8.0, bg);
+            d.stroke_rr(tr.inset(0.5, 0.5), 8.0, 1.0, c.surface_border);
+            d.draw_text(
+                &tip_text,
+                tr.inset(8.0, 0.0),
+                11.5,
+                false,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                c.text,
+            );
+        }
     }
 
     let _ = D2D1_LAYER_OPTIONS_NONE;
@@ -1270,7 +1338,35 @@ fn paint_today(d: &mut Draw, a: &mut RectF) {
                 break;
             }
             let mut r = inner.cut_top(PREVIEW_ROW);
-            d.spot(r, 9.0, Action::ToggleTask(t.id.clone()), true);
+            if let Some((uri, kind)) = st.life.task_link_target(t) {
+                let open = r.cut_right(26.0).center(22.0, 22.0);
+                d.icon_button_tip(
+                    open,
+                    link_glyph(kind),
+                    12.0,
+                    c.dim,
+                    Action::OpenLink(uri.to_string()),
+                    Some(uri.to_string()),
+                );
+            }
+            if let Some(tid) = st.life.task_thread_id(t) {
+                let open = r.cut_right(26.0).center(22.0, 22.0);
+                let tip = match st.life.task_project(t) {
+                    Some(p) => format!("Open T3 thread · {}", p.name),
+                    None => "Open T3 thread".into(),
+                };
+                d.icon_button_tip(
+                    open,
+                    glyph::WINDOW,
+                    12.0,
+                    c.dim,
+                    Action::OpenT3Thread(tid.to_string()),
+                    Some(tip),
+                );
+            }
+            let avail_w = (r.w - 38.0).max(0.0);
+            let row_tip = (d.measure(&t.text, 12.5, false) > avail_w).then(|| t.text.clone());
+            d.spot_tip(r, 9.0, Action::ToggleTask(t.id.clone()), true, row_tip);
             r = r.inset(6.0, 0.0);
             let box_r = r.cut_left(18.0).center(15.0, 15.0);
             d.stroke_rr(
@@ -1440,24 +1536,26 @@ fn paint_tasks(d: &mut Draw, a: &mut RectF) {
             if let Some((uri, kind)) = p.link_target() {
                 let open = row.cut_right(28.0).center(24.0, 24.0);
                 if opacity > 0.5 {
-                    let ch = match kind {
-                        LinkKind::Web => glyph::GLOBE,
-                        LinkKind::Editor => glyph::CODE,
-                        LinkKind::Folder => glyph::FOLDER,
-                        LinkKind::App => glyph::LINK,
-                    };
-                    d.icon_button(open, ch, 12.5, c.dim, Action::OpenLink(uri.to_string()));
+                    d.icon_button_tip(
+                        open,
+                        link_glyph(kind),
+                        12.5,
+                        c.dim,
+                        Action::OpenLink(uri.to_string()),
+                        Some(uri.to_string()),
+                    );
                 }
             }
             if let Some(tid) = &p.t3_thread_id {
                 let open = row.cut_right(28.0).center(24.0, 24.0);
                 if opacity > 0.5 {
-                    d.icon_button(
+                    d.icon_button_tip(
                         open,
                         glyph::WINDOW,
                         12.5,
                         c.dim,
                         Action::OpenT3Thread(tid.clone()),
+                        Some(format!("Open T3 thread · {}", p.name)),
                     );
                 }
             }
@@ -1595,7 +1693,7 @@ fn paint_task_row(d: &mut Draw, mut row: RectF, t: &LifeTask, today: Date) {
     let st = d.st;
     let c = &st.palette;
     let has_meta = task_has_meta(t);
-    let del = row.cut_right(28.0).center(24.0, 24.0);
+    let del = row.cut_right(26.0).center(24.0, 24.0);
     d.icon_button(
         del,
         glyph::CLOSE,
@@ -1603,7 +1701,37 @@ fn paint_task_row(d: &mut Draw, mut row: RectF, t: &LifeTask, today: Date) {
         c.dim,
         Action::DeleteTask(t.id.clone()),
     );
-    d.spot(row, 10.0, Action::ToggleTask(t.id.clone()), true);
+    if let Some((uri, kind)) = st.life.task_link_target(t) {
+        let open = row.cut_right(26.0).center(24.0, 24.0);
+        d.icon_button_tip(
+            open,
+            link_glyph(kind),
+            12.5,
+            c.dim,
+            Action::OpenLink(uri.to_string()),
+            Some(uri.to_string()),
+        );
+    }
+    if let Some(tid) = st.life.task_thread_id(t) {
+        let open = row.cut_right(26.0).center(24.0, 24.0);
+        let tip = match st.life.task_project(t) {
+            Some(p) => format!("Open T3 thread · {}", p.name),
+            None => "Open T3 thread".into(),
+        };
+        d.icon_button_tip(
+            open,
+            glyph::WINDOW,
+            12.5,
+            c.dim,
+            Action::OpenT3Thread(tid.to_string()),
+            Some(tip),
+        );
+    }
+
+    let bold = t.priority == Priority::High && !t.done;
+    let text_avail = (row.w - 41.0).max(0.0);
+    let row_tip = (d.measure(&t.text, 13.0, bold) > text_avail).then(|| t.text.clone());
+    d.spot_tip(row, 10.0, Action::ToggleTask(t.id.clone()), true, row_tip);
 
     let mut q = row.inset(6.0, if has_meta { 6.0 } else { 0.0 });
     let chk_col = q.cut_left(20.0);
@@ -1629,7 +1757,6 @@ fn paint_task_row(d: &mut Draw, mut row: RectF, t: &LifeTask, today: Date) {
     }
     q.cut_left(9.0);
 
-    let bold = t.priority == Priority::High && !t.done;
     let fg = if t.done { c.faint } else { c.text };
     if !has_meta {
         d.draw_text(&t.text, q, 13.0, bold, DWRITE_TEXT_ALIGNMENT_LEADING, fg);
