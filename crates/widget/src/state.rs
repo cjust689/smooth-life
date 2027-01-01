@@ -20,6 +20,7 @@ pub enum Tab {
     Today,
     Tasks,
     FollowUps,
+    Posts,
     Settings,
 }
 
@@ -103,6 +104,15 @@ impl RectF {
     }
 }
 
+/// Something is wrong with the data file. The panel says so instead of showing or saving the wrong thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataProblem {
+    /// The file cannot be read. It is left as it is, and nothing is saved until it can be.
+    Unreadable,
+    /// The last change could not be saved.
+    NotSaved,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     SwitchTab(Tab),
@@ -119,6 +129,8 @@ pub enum Action {
     SnoozeFollowUp(String),
     DeleteFollowUp(String),
     ClearDoneFollowUps,
+    ShowDrafts(bool),
+    ToggleStoryCheck,
     OpenLink(String),
     OpenT3Thread(String),
     FocusInput,
@@ -131,6 +143,7 @@ pub enum Action {
     ToggleAutostart,
     ResetPosition,
     OpenLifeJson,
+    OpenDataFolder,
     CheckUpdates,
     ApplyUpdate,
     DismissCompatBanner,
@@ -147,6 +160,7 @@ pub struct HitBox {
 
 pub struct WidgetState {
     pub life: LifeData,
+    pub data_problem: Option<DataProblem>,
     pub settings: WidgetSettings,
     pub palette: Palette,
     pub compat: SmoothCompat,
@@ -157,6 +171,8 @@ pub struct WidgetState {
     pub prev_tab: Tab,
     pub day_offset: i64,
     pub show_closed: bool,
+    /// Whether the `Posts` tab lists drafts instead of upcoming posts.
+    pub show_drafts: bool,
     pub closing_projects: HashMap<String, Instant>,
     pub scroll_y: f32,
     pub content_h: f32,
@@ -183,6 +199,7 @@ impl WidgetState {
     ) -> Self {
         Self {
             life,
+            data_problem: None,
             settings,
             palette,
             compat,
@@ -193,6 +210,7 @@ impl WidgetState {
             prev_tab: Tab::Today,
             day_offset: 0,
             show_closed: false,
+            show_drafts: false,
             closing_projects: HashMap::new(),
             scroll_y: 0.0,
             content_h: 0.0,
@@ -211,6 +229,18 @@ impl WidgetState {
 
     pub fn today(&self) -> Date {
         Date::of(self.now)
+    }
+
+    /// Leaves the `Posts` tab when the posts are gone, because the tab is then gone as well.
+    pub fn leave_missing_tab(&mut self) {
+        if self.life.has_posts() {
+            return;
+        }
+        for tab in [&mut self.tab, &mut self.prev_tab] {
+            if *tab == Tab::Posts {
+                *tab = Tab::Today;
+            }
+        }
     }
 
     pub fn active_draft(&self) -> &str {

@@ -2,11 +2,12 @@
 //! using Windows Imaging Component (WIC) + Direct2D with strictly synthetic demo data.
 
 use crate::render::{paint_panel, panel_size, TextEngine};
-use crate::state::{RectF, Tab, WidgetState};
+use crate::state::{DataProblem, RectF, Tab, WidgetState};
 use crate::winutil::wide;
 use smooth_life_core::compat::{CompatPolicy, SemVer, SmoothCompat, WidgetSettings};
 use smooth_life_core::date::Date;
 use smooth_life_core::life::demo_data;
+use smooth_life_core::posts::demo_posts;
 use smooth_life_core::theme::{Palette, Rgba};
 use std::path::Path;
 use windows::core::{Result, PCWSTR};
@@ -55,11 +56,25 @@ pub fn render_to_png(view: &str, out_path: &Path, light: bool, scale: f32) -> Re
             version: SemVer::new(0, 7, 1),
         },
     };
-    let mut st = WidgetState::new(demo_data(now), settings, palette, compat, true, now);
+    let mut life = demo_data(now);
+    if matches!(
+        view,
+        "posts" | "posts-failed" | "drafts" | "today-posts" | "settings-posts"
+    ) {
+        demo_posts(&mut life, now, view == "posts-failed");
+    }
+    let mut st = WidgetState::new(life, settings, palette, compat, true, now);
+    st.show_drafts = view == "drafts";
+    st.data_problem = match view {
+        "unreadable" => Some(DataProblem::Unreadable),
+        "not-saved" => Some(DataProblem::NotSaved),
+        _ => None,
+    };
     st.tab = match view {
         "tasks" => Tab::Tasks,
         "followups" => Tab::FollowUps,
-        "settings" => Tab::Settings,
+        "posts" | "posts-failed" | "drafts" => Tab::Posts,
+        "settings" | "settings-posts" => Tab::Settings,
         _ => Tab::Today,
     };
 
