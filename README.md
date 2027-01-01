@@ -66,9 +66,13 @@ smooth-life followup add "Alex Rivera" "Confirm appointment" --contact "alex@exa
 
 Smooth Life connects to [T3 Code](https://t3.codes) and any shell-capable coding agent (VS Code, Claude Code, Codex, Cursor, Antigravity) through the `smooth-life` CLI, the bundled [`skills/smooth-life/SKILL.md`](skills/smooth-life/SKILL.md) skill, and live `life.json` file watching:
 
-1. Put `smooth-life.exe` on your `PATH` and drop [`skills/smooth-life/SKILL.md`](skills/smooth-life/SKILL.md) into your agent's skills directory.
-2. Any project or task added with `--thread <threadId>` gets a **1-click `t3code://` jump button** (automatically resolved against `%USERPROFILE%\.t3\userdata\environment-id`) alongside generic `--link` buttons (`https://`, `vscode://`, `cursor://`, `obsidian://`, or local folders). Tasks linked via `--project <id>` also inherit their project's jump button automatically.
-3. **Optional automatic T3 sync:** Add an hourly scheduled task in T3 Code that scans your unsettled threads and runs `smooth-life project` / `smooth-life task` / `smooth-life followup` commands so active agent work stays surfaced on your desktop without digging through past conversations.
+1. **1-step automatic T3 Code setup (recommended):** Open a new dedicated T3 Code thread (with Full Access enabled) and paste:
+   ```text
+   Read https://raw.githubusercontent.com/cjust689/smooth-life/main/docs/t3-auto-sync.md and follow the Agent Setup Instructions to configure skill-guard, the smooth-life skill, and hourly Smooth Life sync for my T3 Code workspace.
+   ```
+   See [`docs/t3-auto-sync.md`](docs/t3-auto-sync.md) for the full prompt, hourly automation settings, and uninstall instructions. It also includes [`skills/skill-guard/SKILL.md`](skills/skill-guard/SKILL.md) to audit new skills and explain setup changes in plain English.
+2. **Manual skill install:** Put `smooth-life.exe` on your `PATH` and copy [`skills/smooth-life/SKILL.md`](skills/smooth-life/SKILL.md) into your agent's skills directory.
+3. **1-click jump links:** Any project or task added with `--thread <threadId>` gets a **1-click `t3code://` jump button** (automatically resolved against `%USERPROFILE%\.t3\userdata\environment-id`) alongside generic `--link` buttons (`https://`, `vscode://`, `cursor://`, `obsidian://`, or local folders). Tasks linked via `--project <id>` also inherit their project's jump button automatically.
 
 ### Widget Flags
 
