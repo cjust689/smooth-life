@@ -54,6 +54,8 @@ pub struct WidgetSettings {
     pub wake_hour: u8,
     pub sleep_hour: u8,
     pub auto_check_updates: bool,
+    /// Warn in `Posts` when an Instagram channel has no Story in the last or next 24 hours.
+    pub story_check: bool,
     /// Dismissed banner notice for a specific detected Smooth version string (e.g. `"0.8.0"`).
     pub dismissed_smooth_notice: Option<String>,
 }
@@ -73,6 +75,7 @@ impl Default for WidgetSettings {
             wake_hour: 8,
             sleep_hour: 22,
             auto_check_updates: true,
+            story_check: true,
             dismissed_smooth_notice: None,
         }
     }

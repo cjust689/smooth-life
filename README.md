@@ -13,6 +13,10 @@
 | --- | --- |
 | ![Smooth Life Projects and Tasks tab](docs/screenshots/tasks-dark.png) | ![Smooth Life Settings tab](docs/screenshots/settings-dark.png) |
 
+| Posts (optional, for Buffer users) |
+| --- |
+| ![Smooth Life Posts tab with upcoming Buffer posts](docs/screenshots/posts-dark.png) |
+
 ## Features
 
 - **Native Windows 11 Desktop Widget (`smooth-life-widget.exe`):**
@@ -27,6 +31,15 @@
   - Active projects and tasks with 1-click jump links for **web PRs/issues (`https://`)**, **editors (`vscode://`, `cursor://`, `windsurf://`, `zed://`)**, **local folders**, **app URIs (`obsidian://`, `notion://`, `linear://`)**, and **T3 Code threads** (tasks also inherit their linked project's jump target automatically and show full-text hover tooltips when truncated).
   - Smooth hold-then-collapse transition when closing an active project (click during the 1.6 s hold window to undo before it drops into *Show closed*).
   - Inline quick-add (`p: Project - Next (url)`, `f: Who - topic (email)`, `!urgent #project @tomorrow (url)`), 1-click `mailto:` / link launch, and 1-day snooze.
+- **Buffer Posts (`Posts` tab, optional):**
+  - Shows your upcoming posts and drafts from [Buffer](https://buffer.com), with failed posts and drafts waiting for approval first. Click a post to open it in Buffer.
+  - Warns when an Instagram channel has no Story in the last or next 24 hours (can be turned off in Settings).
+  - The next post of the day also shows up in **Up next**. The tab only appears after the first `smooth-life buffer sync`, so nothing changes for people who do not use Buffer.
+  - Smooth Life never signs in to Buffer and never posts. Your coding agent or a script reads the queue and passes it on.
+- **Data Safety:**
+  - Keeps a copy of `life.json` before the first change of each day, for the last 14 days with changes, in `life-backups` next to it. Bring one back with `smooth-life backup restore <YYYY-MM-DD>`.
+  - Never writes over a file it cannot read: the widget and the CLI say so and leave it as it is.
+  - Keeps data that other apps store in `life.json`, and keeps every change when the widget, the CLI and agents save at the same time.
 - **Live Smooth Companion Integration &amp; Upgrade Safety:**
   - Automatically reads `%LOCALAPPDATA%\Smooth\config.toml` (read-only) to mirror your Smooth dark/light mode, accent color, tint, corner radius, and font live.
   - **Smooth compatibility guard:** Checks the installed Smooth version against the tested series (`<= 0.7.x`). If Smooth upgrades ahead of Smooth Life:
@@ -40,7 +53,7 @@
 
 ## Quick Start
 
-### Build from source (Windows 11 + Rust 1.85+)
+### Build from source (Windows 11 + Rust 1.89+)
 
 ```powershell
 cargo build --release --workspace
@@ -60,6 +73,9 @@ smooth-life check meds on
 smooth-life project add "Website Redesign" --next "Ship header" --link "vscode://file/C:/Projects/site"
 smooth-life task add "Verify light theme contrast" --project p1 --due today --high --source vscode --link "https://github.com/org/site/pull/18"
 smooth-life followup add "Alex Rivera" "Confirm appointment" --contact "alex@example.com" --due today
+smooth-life buffer sync --file posts.json
+smooth-life buffer list --drafts
+smooth-life backup list
 ```
 
 ### T3 Code (`t3.codes`) &amp; Coding-Agent Sync

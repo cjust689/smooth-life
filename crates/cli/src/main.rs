@@ -1,11 +1,16 @@
 //! Standalone console CLI for Smooth Life (`life.json`).
 //! Works with any terminal, script, or coding agent (T3 Code, VS Code, Claude Code, Codex, Cursor, etc.).
 
+mod buffer;
+mod clock;
+
+use clock::local_now;
 use smooth_life_core::compat::{SemVer, SmoothCompat, TESTED_SMOOTH_MAX};
 use smooth_life_core::date::Date;
 use smooth_life_core::life::{
     DueState, HabitDef, HabitGroup, LifeData, Priority, ProjectPatch, ProjectStatus, TaskPatch,
 };
+use smooth_life_core::store::{self, Edit, StoreError};
 use smooth_life_core::theme::Palette;
 use std::path::{Path, PathBuf};
 
@@ -44,26 +49,13 @@ Usage:
   smooth-life followup done <id>
   smooth-life followup snooze <id> [days]
   smooth-life followup rm <id>
-  smooth-life followup clear-done";
-
-#[cfg(windows)]
-fn local_now() -> i64 {
-    unsafe {
-        let st = windows::Win32::System::SystemInformation::GetLocalTime();
-        let d = Date::new(st.wYear as i32, st.wMonth as u8, st.wDay as u8);
-        d.days() * smooth_life_core::date::DAY
-            + st.wHour as i64 * 3600
-            + st.wMinute as i64 * 60
-            + st.wSecond as i64
-    }
-}
-
-#[cfg(not(windows))]
-fn local_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
+  smooth-life followup clear-done
+  smooth-life buffer status [--json]
+  smooth-life buffer list [--all|--drafts|--errors] [--channel <handle|service>] [--json]
+  smooth-life buffer sync (--file <posts.json> | --stdin) [--org <name>] [--org-id <id>] [--thread <t3-thread-id>]
+  smooth-life buffer clear
+  smooth-life backup list [--json]
+  smooth-life backup restore <YYYY-MM-DD>";
 
 fn local_app_data() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
@@ -90,9 +82,53 @@ fn detect_smooth_version(lad: Option<&Path>) -> Option<SemVer> {
     SemVer::parse(&stdout)
 }
 
-fn save_life(path: &Path, data: &LifeData) -> Result<(), String> {
-    data.save(path)
-        .map_err(|e| format!("failed to save {}: {e}", path.display()))
+/// Why a command did not work.
+enum Fail {
+    /// Another app wrote to the file in between: the command can simply run again.
+    Changed,
+    Message(String),
+}
+
+impl From<String> for Fail {
+    fn from(msg: String) -> Self {
+        Self::Message(msg)
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(msg: &str) -> Self {
+        Self::Message(msg.into())
+    }
+}
+
+impl From<StoreError> for Fail {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::Changed => Self::Changed,
+            other => Self::Message(other.to_string()),
+        }
+    }
+}
+
+/// Reads the data for a command that only shows it.
+fn load(path: &Path) -> Result<LifeData, Fail> {
+    Ok(store::read(path)?.unwrap_or_default())
+}
+
+/// Opens the data for a subcommand. Only the ones that change something take the lock.
+fn open(path: &Path, sub: &str) -> Result<(Option<Edit>, LifeData), Fail> {
+    if matches!(sub, "list") {
+        return Ok((None, load(path)?));
+    }
+    let (edit, data) = Edit::begin(path)?;
+    Ok((Some(edit), data))
+}
+
+fn save(edit: Option<Edit>, data: &LifeData) -> Result<(), Fail> {
+    if let Some(edit) = edit {
+        edit.commit(data, Date::of(local_now()))?;
+    }
+    Ok(())
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
@@ -125,7 +161,7 @@ fn positionals(args: &[String], valued: &[&str], bools: &[&str]) -> Vec<String> 
     out
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+fn run(args: &[String]) -> Result<(), Fail> {
     let path = life_path();
     let now = local_now();
     let today = Date::of(now);
@@ -195,7 +231,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "status" => {
-            let data = LifeData::load(&path);
+            let data = load(&path)?;
             let score = data.day_score(today);
             let streak = data.streak(today);
             if has_flag(rest, "--json") {
@@ -213,7 +249,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         })
                     })
                     .collect();
-                let out = serde_json::json!({
+                let mut out = serde_json::json!({
                     "date": today.key(),
                     "path": path.display().to_string(),
                     "percent": (score.ratio * 100.0).round() as u32,
@@ -225,6 +261,9 @@ fn run(args: &[String]) -> Result<(), String> {
                     "open_tasks": data.sorted_tasks().into_iter().filter(|t| !t.done).collect::<Vec<_>>(),
                     "open_followups": data.sorted_followups(today).into_iter().filter(|f| !f.done).collect::<Vec<_>>(),
                 });
+                if data.has_posts() {
+                    out["posts"] = buffer::summary(&data, now);
+                }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
@@ -317,11 +356,19 @@ fn run(args: &[String]) -> Result<(), String> {
                     println!("  {} {}{}{}", f.id, f.who, subj, tag);
                 }
             }
+            if data.has_posts() {
+                println!(
+                    "Posts: {} upcoming, {} drafts, {} failed",
+                    data.upcoming_posts().len(),
+                    data.draft_posts().len(),
+                    data.failed_posts()
+                );
+            }
             Ok(())
         }
         "water" | "meal" | "meals" => {
             let id = if cmd == "water" { "water" } else { "meals" };
-            let mut data = LifeData::load(&path);
+            let (edit, mut data) = open(&path, cmd)?;
             let res = match rest.first().map(String::as_str) {
                 None | Some("+1") | Some("add") => data.step_habit(today, id, 1, now),
                 Some("-1") | Some("sub") => data.step_habit(today, id, -1, now),
@@ -341,7 +388,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
             };
             let (c, t) = res.ok_or_else(|| format!("habit '{id}' not found"))?;
-            save_life(&path, &data)?;
+            save(edit, &data)?;
             println!("{id}: {c}/{t}");
             Ok(())
         }
@@ -349,7 +396,7 @@ fn run(args: &[String]) -> Result<(), String> {
             let id = rest
                 .first()
                 .ok_or("usage: smooth-life check <habit-id> [on|off|toggle]")?;
-            let mut data = LifeData::load(&path);
+            let (edit, mut data) = open(&path, cmd)?;
             let done = match rest.get(1).map(String::as_str) {
                 None | Some("on") | Some("done") | Some("true") => {
                     let target = data
@@ -368,9 +415,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 Some("toggle") => data
                     .toggle_habit(today, id, now)
                     .ok_or_else(|| format!("unknown habit '{id}'"))?,
-                Some(other) => return Err(format!("expected on|off|toggle, got '{other}'")),
+                Some(other) => return Err(format!("expected on|off|toggle, got '{other}'").into()),
             };
-            save_life(&path, &data)?;
+            save(edit, &data)?;
             println!("{id}: {}", if done { "done" } else { "open" });
             Ok(())
         }
@@ -378,16 +425,18 @@ fn run(args: &[String]) -> Result<(), String> {
         "task" => run_task(&path, rest, today, now),
         "project" => run_project(&path, rest, now),
         "followup" | "followups" => run_followup(&path, rest, today, now),
-        other => Err(format!(
-            "unknown command '{other}'. Run `smooth-life --help` for usage."
-        )),
+        "buffer" | "posts" => buffer::run(&path, rest, now),
+        "backup" | "backups" => run_backup(&path, rest, now),
+        other => {
+            Err(format!("unknown command '{other}'. Run `smooth-life --help` for usage.").into())
+        }
     }
 }
 
-fn run_habit(path: &Path, args: &[String]) -> Result<(), String> {
+fn run_habit(path: &Path, args: &[String]) -> Result<(), Fail> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
-    let mut data = LifeData::load(path);
+    let (edit, mut data) = open(path, sub)?;
     match sub {
         "list" => {
             if has_flag(rest, "--json") {
@@ -412,7 +461,7 @@ fn run_habit(path: &Path, args: &[String]) -> Result<(), String> {
             }
             let id = pos[0].trim().to_ascii_lowercase();
             if data.habit(&id).is_some() {
-                return Err(format!("habit '{id}' already exists"));
+                return Err(format!("habit '{id}' already exists").into());
             }
             let target = flag_val(rest, "--target")
                 .and_then(|v| v.parse::<u16>().ok())
@@ -432,8 +481,9 @@ fn run_habit(path: &Path, args: &[String]) -> Result<(), String> {
                 unit,
                 icon,
                 enabled: true,
+                ..Default::default()
             });
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("added habit {id}");
             Ok(())
         }
@@ -449,7 +499,7 @@ fn run_habit(path: &Path, args: &[String]) -> Result<(), String> {
                 .ok_or("habit not found")?;
             h.target = n.max(1);
             let (hid, htarget) = (h.id.clone(), h.target);
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("{hid}: target={htarget}");
             Ok(())
         }
@@ -458,20 +508,20 @@ fn run_habit(path: &Path, args: &[String]) -> Result<(), String> {
             let before = data.habits.len();
             data.habits.retain(|h| !h.id.eq_ignore_ascii_case(id));
             if data.habits.len() == before {
-                return Err(format!("habit '{id}' not found"));
+                return Err(format!("habit '{id}' not found").into());
             }
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("removed habit {id}");
             Ok(())
         }
-        other => Err(format!("unknown habit subcommand '{other}'")),
+        other => Err(format!("unknown habit subcommand '{other}'").into()),
     }
 }
 
-fn run_task(path: &Path, args: &[String], today: Date, now: i64) -> Result<(), String> {
+fn run_task(path: &Path, args: &[String], today: Date, now: i64) -> Result<(), Fail> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
-    let mut data = LifeData::load(path);
+    let (edit, mut data) = open(path, sub)?;
     match sub {
         "list" => {
             let all = has_flag(rest, "--all");
@@ -538,7 +588,7 @@ fn run_task(path: &Path, args: &[String], today: Date, now: i64) -> Result<(), S
                 data.add_task(&text, today, now, &source)
             }
             .ok_or("task text cannot be empty")?;
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("{id}");
             Ok(())
         }
@@ -578,9 +628,9 @@ fn run_task(path: &Path, args: &[String], today: Date, now: i64) -> Result<(), S
                 link: link_opt,
             };
             if !data.update_task(id, patch, today) {
-                return Err(format!("task '{id}' not found"));
+                return Err(format!("task '{id}' not found").into());
             }
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("updated {id}");
             Ok(())
         }
@@ -595,33 +645,33 @@ fn run_task(path: &Path, args: &[String], today: Date, now: i64) -> Result<(), S
             t.done = target_done;
             t.completed_at = target_done.then_some(now);
             let tid = t.id.clone();
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("{tid}: {}", if target_done { "done" } else { "open" });
             Ok(())
         }
         "rm" | "delete" => {
             let id = rest.first().ok_or("missing task id")?;
             if !data.delete_task(id) {
-                return Err(format!("task '{id}' not found"));
+                return Err(format!("task '{id}' not found").into());
             }
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("deleted {id}");
             Ok(())
         }
         "clear-done" => {
             let n = data.clear_done_tasks();
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("cleared {n}");
             Ok(())
         }
-        other => Err(format!("unknown task subcommand '{other}'")),
+        other => Err(format!("unknown task subcommand '{other}'").into()),
     }
 }
 
-fn run_project(path: &Path, args: &[String], now: i64) -> Result<(), String> {
+fn run_project(path: &Path, args: &[String], now: i64) -> Result<(), Fail> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
-    let mut data = LifeData::load(path);
+    let (edit, mut data) = open(path, sub)?;
     match sub {
         "list" => {
             let all = has_flag(rest, "--all");
@@ -656,7 +706,7 @@ fn run_project(path: &Path, args: &[String], now: i64) -> Result<(), String> {
             let id = data
                 .add_project(&name, &next, thread, link, now)
                 .ok_or("project name cannot be empty")?;
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("{id}");
             Ok(())
         }
@@ -676,7 +726,7 @@ fn run_project(path: &Path, args: &[String], now: i64) -> Result<(), String> {
                 Some("active") => Some(ProjectStatus::Active),
                 Some("waiting") => Some(ProjectStatus::Waiting),
                 Some("done" | "closed") => Some(ProjectStatus::Done),
-                Some(other) => return Err(format!("unknown status '{other}'")),
+                Some(other) => return Err(format!("unknown status '{other}'").into()),
             };
             let thread_opt = thread
                 .as_deref()
@@ -692,9 +742,9 @@ fn run_project(path: &Path, args: &[String], now: i64) -> Result<(), String> {
                 status,
             };
             if !data.update_project(id, patch, now) {
-                return Err(format!("project '{id}' not found"));
+                return Err(format!("project '{id}' not found").into());
             }
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("updated {id}");
             Ok(())
         }
@@ -706,9 +756,9 @@ fn run_project(path: &Path, args: &[String], now: i64) -> Result<(), String> {
                 ProjectStatus::Active
             };
             if !data.set_project_status(id, status, now) {
-                return Err(format!("project '{id}' not found"));
+                return Err(format!("project '{id}' not found").into());
             }
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("{id}: {status:?}");
             Ok(())
         }
@@ -720,32 +770,32 @@ fn run_project(path: &Path, args: &[String], now: i64) -> Result<(), String> {
                 "active" => ProjectStatus::Active,
                 "waiting" => ProjectStatus::Waiting,
                 "done" | "closed" => ProjectStatus::Done,
-                other => return Err(format!("unknown status '{other}'")),
+                other => return Err(format!("unknown status '{other}'").into()),
             };
             if !data.set_project_status(&rest[0], status, now) {
-                return Err(format!("project '{}' not found", rest[0]));
+                return Err(format!("project '{}' not found", rest[0]).into());
             }
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("{}: {status:?}", rest[0]);
             Ok(())
         }
         "rm" | "delete" => {
             let id = rest.first().ok_or("missing project id")?;
             if !data.delete_project(id) {
-                return Err(format!("project '{id}' not found"));
+                return Err(format!("project '{id}' not found").into());
             }
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("deleted {id}");
             Ok(())
         }
-        other => Err(format!("unknown project subcommand '{other}'")),
+        other => Err(format!("unknown project subcommand '{other}'").into()),
     }
 }
 
-fn run_followup(path: &Path, args: &[String], today: Date, now: i64) -> Result<(), String> {
+fn run_followup(path: &Path, args: &[String], today: Date, now: i64) -> Result<(), Fail> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
-    let mut data = LifeData::load(path);
+    let (edit, mut data) = open(path, sub)?;
     match sub {
         "list" => {
             let all = has_flag(rest, "--all");
@@ -789,7 +839,7 @@ fn run_followup(path: &Path, args: &[String], today: Date, now: i64) -> Result<(
                 None
             }
             .ok_or("usage: smooth-life followup add <who> <subject> [--contact email|url] [--due YYYY-MM-DD|today|tomorrow]")?;
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("{id}");
             Ok(())
         }
@@ -818,9 +868,9 @@ fn run_followup(path: &Path, args: &[String], today: Date, now: i64) -> Result<(
                 due_opt,
                 today,
             ) {
-                return Err(format!("follow-up '{id}' not found"));
+                return Err(format!("follow-up '{id}' not found").into());
             }
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("updated {id}");
             Ok(())
         }
@@ -835,7 +885,7 @@ fn run_followup(path: &Path, args: &[String], today: Date, now: i64) -> Result<(
             f.done = target_done;
             f.completed_at = target_done.then_some(now);
             let fid = f.id.clone();
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("{fid}: {}", if target_done { "done" } else { "open" });
             Ok(())
         }
@@ -845,33 +895,80 @@ fn run_followup(path: &Path, args: &[String], today: Date, now: i64) -> Result<(
             let next = data
                 .snooze_followup(id, days, today)
                 .ok_or("follow-up not found")?;
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("{id}: snoozed to {next}");
             Ok(())
         }
         "rm" | "delete" => {
             let id = rest.first().ok_or("missing follow-up id")?;
             if !data.delete_followup(id) {
-                return Err(format!("follow-up '{id}' not found"));
+                return Err(format!("follow-up '{id}' not found").into());
             }
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("deleted {id}");
             Ok(())
         }
         "clear-done" => {
             let n = data.clear_done_followups();
-            save_life(path, &data)?;
+            save(edit, &data)?;
             println!("cleared {n}");
             Ok(())
         }
-        other => Err(format!("unknown followup subcommand '{other}'")),
+        other => Err(format!("unknown followup subcommand '{other}'").into()),
+    }
+}
+
+fn run_backup(path: &Path, args: &[String], now: i64) -> Result<(), Fail> {
+    match args.first().map(String::as_str).unwrap_or("list") {
+        "list" => {
+            let days: Vec<String> = store::backups(path).into_iter().map(Date::key).collect();
+            if has_flag(args, "--json") {
+                let out = serde_json::json!({
+                    "folder": store::backup_dir(path).display().to_string(),
+                    "days": days,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else if days.is_empty() {
+                println!("No backups yet. One is kept before the first change of each day.");
+            } else {
+                println!("Backups in {}:", store::backup_dir(path).display());
+                days.iter().for_each(|d| println!("  {d}"));
+            }
+            Ok(())
+        }
+        "restore" => {
+            let day = args
+                .get(1)
+                .and_then(|d| Date::parse(d))
+                .ok_or("usage: smooth-life backup restore <YYYY-MM-DD>")?;
+            let kept = store::restore(path, day, now)?;
+            println!("restored {}", day.key());
+            if let Some(file) = kept {
+                println!("the replaced file is kept at {}", file.display());
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown backup subcommand '{other}'").into()),
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(e) = run(&args) {
-        eprintln!("smooth-life: {e}");
-        std::process::exit(1);
+    let mut result = run(&args);
+    for _ in 1..store::CHANGE_ATTEMPTS {
+        if !matches!(result, Err(Fail::Changed)) {
+            break;
+        }
+        result = run(&args);
     }
+    let msg = match result {
+        Ok(()) => return,
+        Err(Fail::Changed) => StoreError::Changed.to_string(),
+        Err(Fail::Message(msg)) => msg,
+    };
+    eprintln!("smooth-life: {msg}");
+    std::process::exit(1);
 }

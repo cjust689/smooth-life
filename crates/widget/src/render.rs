@@ -1,7 +1,7 @@
 //! Direct2D + DirectWrite glass UI renderer and hit-test layout engine.
 //! Renders identically onto the live DWM Acrylic window and offscreen WIC PNG bitmaps.
 
-use crate::state::{Action, HitBox, RectF, Tab, WidgetState, PANEL_MAX_H, PANEL_W};
+use crate::state::{Action, DataProblem, HitBox, RectF, Tab, WidgetState, PANEL_MAX_H, PANEL_W};
 use crate::winutil::wide;
 use smooth_life_core::compat::{
     CompatPolicy, LayerMode, SmoothCompat, ThemePref, TESTED_SMOOTH_MAX,
@@ -29,6 +29,8 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows_core::Interface;
 use windows_numerics::Vector2;
 
+mod posts;
+
 const PAD: f32 = 18.0;
 const COUNTER_ROW: f32 = 58.0;
 const TOGGLE_ROW: f32 = 44.0;
@@ -41,6 +43,7 @@ const TASK_ROW: f32 = 38.0;
 const TASK_ROW_META: f32 = 52.0;
 const FOLLOWUP_ROW: f32 = 58.0;
 const PREVIEW_ROW: f32 = 34.0;
+const SETTING_ROW: f32 = 46.0;
 
 /// Segoe Fluent Icons glyphs built into Windows 11.
 pub mod glyph {
@@ -71,6 +74,8 @@ pub mod glyph {
     pub const REFRESH: char = '\u{E72C}';
     pub const TODO: char = '\u{E9D5}';
     pub const INFO: char = '\u{E946}';
+    pub const SEND: char = '\u{E724}';
+    pub const CALENDAR: char = '\u{E787}';
 }
 
 fn habit_glyph(icon: &str) -> char {
@@ -176,12 +181,20 @@ fn up_next_count(st: &WidgetState) -> usize {
         .iter()
         .filter(|p| p.status != ProjectStatus::Done)
         .count();
-    let mut n = usize::from(due > 0);
+    let mut n = usize::from(due > 0) + usize::from(posts::up_next(st).is_some());
     n += open_tasks.min(2);
     if n < 3 && active_proj > 0 {
         n += active_proj.min(3 - n);
     }
     n.min(3)
+}
+
+fn has_instagram(st: &WidgetState) -> bool {
+    st.life
+        .buffer
+        .iter()
+        .flat_map(|b| &b.channels)
+        .any(|c| c.service.eq_ignore_ascii_case("instagram"))
 }
 
 pub fn body_height(st: &WidgetState) -> f32 {
@@ -235,17 +248,20 @@ pub fn body_height(st: &WidgetState) -> f32 {
                 SEC_H + CARD_PAD + list.len() as f32 * FOLLOWUP_ROW
             }
         }
+        Tab::Posts => posts::height(st),
+        Tab::Settings if has_instagram(st) => 456.0 + SETTING_ROW,
         Tab::Settings => 456.0,
     }
 }
 
 /// Computes the ideal logical `(width, height)` for the panel in DIPs.
 pub fn panel_size(st: &WidgetState) -> (f32, f32) {
-    let banner = if st.show_compat_banner() || st.update_available.is_some() {
-        42.0
-    } else {
-        0.0
-    };
+    let banner =
+        if st.data_problem.is_some() || st.show_compat_banner() || st.update_available.is_some() {
+            42.0
+        } else {
+            0.0
+        };
     let foot = match st.tab {
         Tab::Tasks | Tab::FollowUps if !st.compat.should_pause(st.settings.compat_policy) => 44.0,
         _ => 0.0,
@@ -703,8 +719,29 @@ pub fn paint_panel(
     }
     d.icon_button(close_btn, glyph::CLOSE, 12.5, c.dim, Action::HideToTray);
 
-    // Optional Smooth compatibility or GitHub update banner.
-    if let Some(rel) = &st.update_available {
+    // One banner at a time: data problems first, then updates, then Smooth compatibility.
+    if let Some(problem) = st.data_problem {
+        let mut ban = a.cut_top(34.0);
+        a.cut_top(8.0);
+        d.fill_rr(ban, 10.0, c.bad.alpha(0.14));
+        d.stroke_rr(ban.inset(0.5, 0.5), 10.0, 1.0, c.bad.alpha(0.42));
+        let msg = match problem {
+            DataProblem::Unreadable => {
+                let act = ban.cut_right(92.0).inset(4.0, 4.0);
+                d.pill_button(act, "Open folder", false, Action::OpenDataFolder);
+                "Data file can't be read. Nothing was changed."
+            }
+            DataProblem::NotSaved => "Your last change was not saved. Please try again.",
+        };
+        d.draw_text(
+            msg,
+            ban.inset(10.0, 0.0),
+            12.0,
+            true,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+            c.text,
+        );
+    } else if let Some(rel) = &st.update_available {
         let mut ban = a.cut_top(34.0);
         a.cut_top(8.0);
         d.fill_rr(ban, 10.0, c.accent.alpha(0.16));
@@ -757,15 +794,14 @@ pub fn paint_panel(
         }
     }
 
-    // 3-tab segmented control.
+    // Segmented control. `Posts` is only there for people who sync Buffer.
     let seg_r = a.cut_top(36.0);
     a.cut_top(10.0);
     d.fill_rr(seg_r, 12.0, c.card);
     let inner_seg = seg_r.inset(3.0, 3.0);
-    let col_w = (inner_seg.w - 4.0) / 3.0;
     let open_tasks = st.life.open_tasks();
     let open_fus = st.life.open_followups();
-    let tabs = [
+    let mut tabs = vec![
         (
             if all_done {
                 "Today".to_string()
@@ -791,6 +827,15 @@ pub fn paint_panel(
             Tab::FollowUps,
         ),
     ];
+    if st.life.has_posts() {
+        let label = match st.life.upcoming_posts().len() {
+            0 => "Posts".to_string(),
+            n => format!("Posts  {n}"),
+        };
+        tabs.push((label, Tab::Posts));
+    }
+    let col_w = (inner_seg.w - 2.0 * (tabs.len() - 1) as f32) / tabs.len() as f32;
+    let tab_font = if tabs.len() > 3 { 12.0 } else { 12.5 };
     for (i, (label, tab)) in tabs.iter().enumerate() {
         let tr = RectF::new(
             inner_seg.x + i as f32 * (col_w + 2.0),
@@ -814,7 +859,7 @@ pub fn paint_panel(
         d.draw_text(
             label,
             tr,
-            12.5,
+            tab_font,
             active,
             DWRITE_TEXT_ALIGNMENT_CENTER,
             if active { c.text } else { c.dim },
@@ -863,6 +908,7 @@ pub fn paint_panel(
             Tab::Today => paint_today(&mut d, &mut body_r),
             Tab::Tasks => paint_tasks(&mut d, &mut body_r),
             Tab::FollowUps => paint_followups(&mut d, &mut body_r),
+            Tab::Posts => posts::paint(&mut d, &mut body_r),
             Tab::Settings => paint_settings(&mut d, &mut body_r),
         }
     }
@@ -1325,6 +1371,10 @@ fn paint_today(d: &mut Draw, a: &mut RectF) {
                 format!("{} · {}", f.who, f.subject)
             };
             d.draw_text(&txt, r, 12.5, true, DWRITE_TEXT_ALIGNMENT_LEADING, c.text);
+            shown += 1;
+        }
+        if let Some(p) = posts::up_next(st) {
+            posts::paint_up_next(d, inner.cut_top(PREVIEW_ROW), p);
             shown += 1;
         }
         for t in st
@@ -2067,13 +2117,14 @@ fn paint_settings(d: &mut Draw, a: &mut RectF) {
         DWRITE_TEXT_ALIGNMENT_LEADING,
         c.dim,
     );
-    let card2 = a.cut_top(156.0);
+    let story_row = if has_instagram(st) { SETTING_ROW } else { 0.0 };
+    let card2 = a.cut_top(156.0 + story_row);
     a.cut_top(10.0);
     d.card(card2);
     let mut inner2 = card2.inset(12.0, 8.0);
     paint_toggle_row(
         d,
-        inner2.cut_top(46.0),
+        inner2.cut_top(SETTING_ROW),
         "Gentle reminders",
         "Water, meds, movement & due follow-ups",
         st.settings.reminders,
@@ -2086,7 +2137,7 @@ fn paint_settings(d: &mut Draw, a: &mut RectF) {
     };
     paint_action_row(
         d,
-        inner2.cut_top(46.0),
+        inner2.cut_top(SETTING_ROW),
         "Water nudge interval",
         "Click to cycle Off / 60m / 90m / 120m",
         &wlbl,
@@ -2094,12 +2145,22 @@ fn paint_settings(d: &mut Draw, a: &mut RectF) {
     );
     paint_toggle_row(
         d,
-        inner2.cut_top(46.0),
+        inner2.cut_top(SETTING_ROW),
         "Start with Windows",
         "Launch Smooth Life automatically at sign-in",
         st.autostart,
         Action::ToggleAutostart,
     );
+    if has_instagram(st) {
+        paint_toggle_row(
+            d,
+            inner2.cut_top(SETTING_ROW),
+            "Instagram Story check",
+            "Warn in Posts when 24 hours pass without one",
+            st.settings.story_check,
+            Action::ToggleStoryCheck,
+        );
+    }
 
     // Quick utility buttons.
     let btns = a.cut_top(34.0);

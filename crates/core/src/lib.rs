@@ -3,19 +3,12 @@
 pub mod compat;
 pub mod date;
 pub mod life;
+pub mod posts;
+pub mod store;
 pub mod theme;
 pub mod update;
 
 use std::path::{Path, PathBuf};
-
-/// Atomically writes serialized JSON to `path` via a sibling `.tmp` file so readers never observe partial JSON.
-pub fn save_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
-    write_atomic(path, &bytes)
-}
 
 /// Atomically writes UTF-8 text to `path` via a sibling `.tmp` file.
 pub fn save_text_atomic(path: &Path, text: &str) -> std::io::Result<()> {
@@ -26,17 +19,7 @@ pub fn save_text_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("data")
-    ));
-    std::fs::write(&tmp, bytes)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        // On Windows, `rename` over an existing file can occasionally fail if another reader holds a handle briefly.
-        let _ = std::fs::remove_file(path);
-        std::fs::rename(&tmp, path).map_err(|_| e)?;
-    }
-    Ok(())
+    store::replace(path, bytes)
 }
 
 /// Resolves the shared `life.json` path:

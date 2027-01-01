@@ -2,17 +2,18 @@
 //! directory live-watcher, system tray icon/menu, gentle reminders, and background update/compat checks.
 
 use crate::render::{paint_panel, panel_size, TextEngine};
-use crate::state::{Action, RectF, Tab, WidgetState, PROJECT_DROP, PROJECT_HOLD};
+use crate::state::{Action, DataProblem, RectF, Tab, WidgetState, PROJECT_DROP, PROJECT_HOLD};
 use crate::updater;
 use crate::winutil::{self, wide};
 use smooth_life_core::compat::{LayerMode, SmoothCompat, ThemePref, WidgetSettings};
-use smooth_life_core::life::{LifeData, LifeReminder, ProjectStatus};
+use smooth_life_core::life::{Added, LifeData, LifeReminder, ProjectStatus};
+use smooth_life_core::store;
 use smooth_life_core::theme::Palette;
 use smooth_life_core::update::ReleaseInfo;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -108,7 +109,8 @@ struct Runtime {
     pressed_hit: Option<usize>,
     tracking_leave: bool,
     async_box: Arc<Mutex<SharedAsync>>,
-    self_write_at: Option<Instant>,
+    /// Whether `st.life` came from the file, or from there being none yet. Only then may it be written back.
+    life_known: bool,
     visible: bool,
     allow_activate: bool,
 }
@@ -116,6 +118,21 @@ struct Runtime {
 thread_local! {
     static APP: RefCell<Option<Runtime>> = const { RefCell::new(None) };
     static HOOK_HWND: RefCell<HWND> = RefCell::new(HWND::default());
+    /// Whether the panel belongs behind the other windows. Kept apart from `APP` so that it can always be read.
+    static AT_BOTTOM: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` on the widget. Windows calls back into the window while another call is still running, for example
+/// when the panel resizes or hides itself. Such a nested call is skipped: taking the state twice would end the
+/// program.
+fn with_app<R>(f: impl FnOnce(&mut Runtime) -> R) -> Option<R> {
+    APP.with(|c| {
+        let mut app = c.try_borrow_mut().ok()?;
+        let rt = app.as_mut()?;
+        let out = f(rt);
+        rt.note_layer();
+        Some(out)
+    })
 }
 
 /// Sends `WM_CLOSE` to any running `SmoothLifeDesktopWidget` instance.
@@ -152,13 +169,19 @@ pub fn run_widget() -> Result<()> {
     let life_path = winutil::life_json_path();
     let settings_path = winutil::settings_toml_path();
     let settings = WidgetSettings::load(&settings_path);
-    let life = LifeData::load(&life_path);
+    let (life, life_known) = match store::read(&life_path) {
+        Ok(found) => (found.unwrap_or_default(), true),
+        Err(_) => (LifeData::default(), false),
+    };
     let smooth_ver = winutil::detect_smooth_version();
     let compat = SmoothCompat::evaluate(smooth_ver);
     let palette = resolve_palette(&settings, &compat);
     let autostart = winutil::autostart_enabled();
     let now = winutil::local_now();
-    let st = WidgetState::new(life, settings, palette, compat, autostart, now);
+    let mut st = WidgetState::new(life, settings, palette, compat, autostart, now);
+    if !life_known {
+        st.data_problem = Some(DataProblem::Unreadable);
+    }
 
     let d2d: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
     let text = TextEngine::new()?;
@@ -235,13 +258,14 @@ pub fn run_widget() -> Result<()> {
         pressed_hit: None,
         tracking_leave: false,
         async_box: async_box.clone(),
-        self_write_at: None,
+        life_known,
         visible: true,
         allow_activate: false,
     };
     rt.st.last_width = lw;
     rt.st.last_height = lh;
     rt.add_tray_icon();
+    rt.note_layer();
 
     HOOK_HWND.with(|h| *h.borrow_mut() = hwnd);
     let hook: HWINEVENTHOOK = unsafe {
@@ -545,7 +569,23 @@ impl Runtime {
         }
     }
 
+    fn note_layer(&self) {
+        AT_BOTTOM.set(self.st.settings.layer == LayerMode::Desktop && self.dragging.is_none());
+    }
+
+    /// Takes over the scale of the screen the panel is on now.
+    fn follow_dpi(&mut self) {
+        let dpi = unsafe { GetDpiForWindow(self.hwnd).max(96) as f32 };
+        if dpi != self.dpi {
+            self.dpi = dpi;
+            self.rt = None;
+            self.st.last_width = 0.0;
+            self.invalidate();
+        }
+    }
+
     fn sync_zorder(&self, front: HWND) {
+        self.note_layer();
         if !self.visible {
             return;
         }
@@ -593,6 +633,7 @@ impl Runtime {
 
     fn paint(&mut self) {
         self.st.now = winutil::local_now();
+        self.st.leave_missing_tab();
         self.sync_window_size();
         let bounds = RectF::new(0.0, 0.0, self.st.last_width, self.st.last_height);
         if self.ensure_rt().is_err() {
@@ -623,10 +664,28 @@ impl Runtime {
         }
     }
 
-    fn save_life(&mut self) {
-        self.self_write_at = Some(Instant::now());
-        let _ = self.st.life.save(&self.life_path);
+    /// Applies a change to the newest data in the file, saves it and shows the result. Changes made by agents
+    /// or other apps in the meantime are kept. Returns `None` when nothing was changed or saved.
+    fn edit<R>(&mut self, change: impl Fn(&mut LifeData) -> Option<R>) -> Option<R> {
+        let today = self.st.today();
+        let known = self.life_known.then_some(&self.st.life);
+        let out = match store::change(&self.life_path, today, known, change) {
+            Ok((life, out)) => {
+                self.st.life = life;
+                self.st.data_problem = None;
+                self.life_known = true;
+                out
+            }
+            Err(e) => {
+                self.st.data_problem = Some(match e {
+                    store::StoreError::Damaged { .. } => DataProblem::Unreadable,
+                    _ => DataProblem::NotSaved,
+                });
+                None
+            }
+        };
         self.invalidate();
+        out
     }
 
     fn save_settings(&mut self) {
@@ -643,37 +702,43 @@ impl Runtime {
         self.invalidate();
     }
 
-    fn reload_external(&mut self) {
-        let ignore_life = self
-            .self_write_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(600));
-        if !ignore_life {
-            let parsed = LifeData::load(&self.life_path);
-            if parsed != self.st.life {
-                if !self.st.show_closed {
-                    let now_at = Instant::now();
-                    for p in &parsed.projects {
-                        if p.status == ProjectStatus::Done
-                            && self
-                                .st
-                                .life
-                                .projects
-                                .iter()
-                                .any(|old| old.id == p.id && old.status != ProjectStatus::Done)
-                        {
-                            self.st.closing_projects.insert(p.id.clone(), now_at);
-                        }
-                    }
+    fn show_external(&mut self, parsed: LifeData) {
+        if !self.st.show_closed {
+            let now_at = Instant::now();
+            for p in &parsed.projects {
+                let was_open = |old: &smooth_life_core::life::Project| {
+                    old.id == p.id && old.status != ProjectStatus::Done
+                };
+                if p.status == ProjectStatus::Done && self.st.life.projects.iter().any(was_open) {
+                    self.st.closing_projects.insert(p.id.clone(), now_at);
                 }
-                self.st.closing_projects.retain(|id, _| {
-                    parsed
-                        .projects
-                        .iter()
-                        .any(|p| p.id == *id && p.status == ProjectStatus::Done)
-                });
-                self.st.life = parsed;
-                self.schedule_drop_timer();
             }
+        }
+        self.st.closing_projects.retain(|id, _| {
+            parsed
+                .projects
+                .iter()
+                .any(|p| p.id == *id && p.status == ProjectStatus::Done)
+        });
+        self.st.life = parsed;
+        self.schedule_drop_timer();
+    }
+
+    fn reload_external(&mut self) {
+        match store::read(&self.life_path) {
+            Ok(Some(parsed)) => {
+                // A change that was not saved stays on the banner until one is.
+                if self.st.data_problem == Some(DataProblem::Unreadable) {
+                    self.st.data_problem = None;
+                }
+                self.life_known = true;
+                if parsed != self.st.life {
+                    self.show_external(parsed);
+                }
+            }
+            // Keep what is on screen: it is written back with the next change.
+            Ok(None) => {}
+            Err(_) => self.st.data_problem = Some(DataProblem::Unreadable),
         }
         self.refresh_palette();
         self.invalidate();
@@ -735,45 +800,33 @@ impl Runtime {
                 self.invalidate();
             }
             Action::StepHabit { id, delta } => {
-                if self.st.life.step_habit(day, &id, delta, now).is_some() {
-                    self.save_life();
-                }
+                self.edit(|l| l.step_habit(day, &id, delta, now));
             }
             Action::ToggleHabit(id) => {
-                if self.st.life.toggle_habit(day, &id, now).is_some() {
-                    self.save_life();
-                }
+                self.edit(|l| l.toggle_habit(day, &id, now));
             }
             Action::ToggleTask(id) => {
-                if self.st.life.toggle_task(&id, now).is_some() {
-                    self.save_life();
-                }
+                self.edit(|l| l.toggle_task(&id, now));
             }
             Action::DeleteTask(id) => {
-                if self.st.life.delete_task(&id) {
-                    self.save_life();
-                }
+                self.edit(|l| l.delete_task(&id).then_some(()));
             }
             Action::ClearDoneTasks => {
-                if self.st.life.clear_done_tasks() > 0 {
-                    self.save_life();
-                }
+                self.edit(|l| (l.clear_done_tasks() > 0).then_some(()));
             }
             Action::ToggleProject(id) => {
-                if let Some(status) = self.st.life.toggle_project(&id, now) {
+                if let Some(status) = self.edit(|l| l.toggle_project(&id, now)) {
                     if status == ProjectStatus::Done && !self.st.show_closed {
                         self.st.closing_projects.insert(id, Instant::now());
                         self.schedule_drop_timer();
                     } else {
                         self.st.closing_projects.remove(&id);
                     }
-                    self.save_life();
                 }
             }
             Action::DeleteProject(id) => {
-                self.st.closing_projects.remove(&id);
-                if self.st.life.delete_project(&id) {
-                    self.save_life();
+                if self.edit(|l| l.delete_project(&id).then_some(())).is_some() {
+                    self.st.closing_projects.remove(&id);
                 }
             }
             Action::ToggleShowClosed => {
@@ -784,24 +837,26 @@ impl Runtime {
                 self.invalidate();
             }
             Action::ToggleFollowUp(id) => {
-                if self.st.life.toggle_followup(&id, now).is_some() {
-                    self.save_life();
-                }
+                self.edit(|l| l.toggle_followup(&id, now));
             }
             Action::SnoozeFollowUp(id) => {
-                if self.st.life.snooze_followup(&id, 1, today).is_some() {
-                    self.save_life();
-                }
+                self.edit(|l| l.snooze_followup(&id, 1, today));
             }
             Action::DeleteFollowUp(id) => {
-                if self.st.life.delete_followup(&id) {
-                    self.save_life();
-                }
+                self.edit(|l| l.delete_followup(&id).then_some(()));
             }
             Action::ClearDoneFollowUps => {
-                if self.st.life.clear_done_followups() > 0 {
-                    self.save_life();
-                }
+                self.edit(|l| (l.clear_done_followups() > 0).then_some(()));
+            }
+            Action::ShowDrafts(drafts) => {
+                self.st.show_drafts = drafts;
+                self.st.scroll_y = 0.0;
+                self.invalidate();
+            }
+            Action::ToggleStoryCheck => {
+                self.st.settings.story_check ^= true;
+                self.save_settings();
+                self.invalidate();
             }
             Action::OpenLink(uri) => winutil::open_target(&uri),
             Action::OpenT3Thread(tid) => {
@@ -825,19 +880,20 @@ impl Runtime {
                 if text.is_empty() {
                     return;
                 }
-                let ok = match self.st.tab {
-                    Tab::FollowUps => self.st.life.add_followup(&text, today, now, "").is_some(),
-                    _ => {
-                        let added = self.st.life.quick_add(&text, today, now, "");
-                        if matches!(added, Some(smooth_life_core::life::Added::FollowUp(_))) {
-                            self.st.tab = Tab::FollowUps;
-                        }
-                        added.is_some()
+                let on_followups = self.st.tab == Tab::FollowUps;
+                let added = self.edit(|l| {
+                    if on_followups {
+                        l.add_followup(&text, today, now, "").map(Added::FollowUp)
+                    } else {
+                        l.quick_add(&text, today, now, "")
                     }
-                };
-                if ok {
+                });
+                // The text stays in the box unless it was saved.
+                if let Some(added) = added {
                     self.st.active_draft_mut().clear();
-                    self.save_life();
+                    if matches!(added, Added::FollowUp(_)) {
+                        self.st.tab = Tab::FollowUps;
+                    }
                 }
             }
             Action::ToggleReminders => {
@@ -901,8 +957,14 @@ impl Runtime {
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
+                self.follow_dpi();
             }
             Action::OpenLifeJson => winutil::open_target(&self.life_path.to_string_lossy()),
+            Action::OpenDataFolder => {
+                if let Some(dir) = self.life_path.parent() {
+                    winutil::open_target(&dir.to_string_lossy());
+                }
+            }
             Action::CheckUpdates => {
                 self.st.update_status = Some("Checking GitHub releases...".into());
                 self.invalidate();
@@ -938,6 +1000,7 @@ impl Runtime {
             }
             Action::HideToTray => {
                 self.visible = false;
+                self.st.input_focused = false;
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
@@ -1037,67 +1100,74 @@ impl Runtime {
             }
         }
     }
+}
 
-    fn show_tray_menu(&self) {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else { return };
-            let add = |id: usize, text: &str, checked: bool| {
-                let w = wide(text);
-                let flags = MF_STRING
-                    | if checked {
-                        MF_CHECKED
-                    } else {
-                        Default::default()
-                    };
-                let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
-            };
-            add(
-                IDM_SHOW,
-                if self.visible {
-                    "Bring panel to view"
+/// Shows the menu of the panel and the tray icon. The menu handles messages of its own while it is open, so the
+/// state must not be held here.
+fn show_tray_menu(hwnd: HWND) {
+    let Some((visible, layer, policy)) = with_app(|rt| {
+        let set = &rt.st.settings;
+        (rt.visible, set.layer, set.compat_policy)
+    }) else {
+        return;
+    };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let add = |id: usize, text: &str, checked: bool| {
+            let w = wide(text);
+            let flags = MF_STRING
+                | if checked {
+                    MF_CHECKED
                 } else {
-                    "Show Life Status"
-                },
-                false,
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            add(
-                IDM_LAYER_DESKTOP,
-                "Rest on desktop (behind windows)",
-                self.st.settings.layer == LayerMode::Desktop,
-            );
-            add(
-                IDM_LAYER_TOP,
-                "Keep on top",
-                self.st.settings.layer == LayerMode::AlwaysOnTop,
-            );
-            add(
-                IDM_STRICT_PAUSE,
-                "Pause automatically if Smooth upgrades ahead",
-                self.st.settings.compat_policy
-                    == smooth_life_core::compat::CompatPolicy::StrictPause,
-            );
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            add(IDM_RESET_POS, "Reset desktop position", false);
-            add(IDM_CHECK_UPDATE, "Check for updates", false);
-            add(IDM_OPEN_LIFE, "Open life.json", false);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            add(IDM_QUIT, "Quit Smooth Life", false);
+                    Default::default()
+                };
+            let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
+        };
+        add(
+            IDM_SHOW,
+            if visible {
+                "Bring panel to view"
+            } else {
+                "Show Life Status"
+            },
+            false,
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(
+            IDM_LAYER_DESKTOP,
+            "Rest on desktop (behind windows)",
+            layer == LayerMode::Desktop,
+        );
+        add(
+            IDM_LAYER_TOP,
+            "Keep on top",
+            layer == LayerMode::AlwaysOnTop,
+        );
+        add(
+            IDM_STRICT_PAUSE,
+            "Pause automatically if Smooth upgrades ahead",
+            policy == smooth_life_core::compat::CompatPolicy::StrictPause,
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(IDM_RESET_POS, "Reset desktop position", false);
+        add(IDM_CHECK_UPDATE, "Check for updates", false);
+        add(IDM_OPEN_LIFE, "Open life.json", false);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        add(IDM_QUIT, "Quit Smooth Life", false);
 
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                Some(0),
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -1130,142 +1200,126 @@ unsafe extern "system" fn wnd_proc(
     match msg {
         WM_MOUSEACTIVATE => {
             // Avoid stealing keyboard focus from active apps on normal clicks (habit toggles, +1 water, etc.).
-            let allow = APP.with(|c| c.borrow().as_ref().is_some_and(|r| r.allow_activate));
+            let allow = with_app(|rt| rt.allow_activate).unwrap_or(false);
             return LRESULT(if allow { 1 } else { 3 }); // MA_ACTIVATE=1, MA_NOACTIVATE=3
         }
         WM_WINDOWPOSCHANGING => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow().as_ref() {
-                    if rt.st.settings.layer == LayerMode::Desktop && rt.dragging.is_none() {
-                        let wp = &mut *(lparam.0 as *mut WINDOWPOS);
-                        let front = GetForegroundWindow();
-                        if !winutil::is_desktop_window(front) && wp.hwndInsertAfter != HWND_BOTTOM {
-                            wp.hwndInsertAfter = HWND_BOTTOM;
-                        }
-                    }
+            // Sent while the widget moves or resizes itself, so its state is often in use right now.
+            if AT_BOTTOM.get() {
+                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                let front = GetForegroundWindow();
+                if !winutil::is_desktop_window(front) && wp.hwndInsertAfter != HWND_BOTTOM {
+                    wp.hwndInsertAfter = HWND_BOTTOM;
                 }
-            });
+            }
             return LRESULT(0);
         }
         WM_PAINT => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    rt.paint();
-                }
+            with_app(|rt| {
+                rt.paint();
             });
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    if let Some((sx, sy, wx, wy)) = rt.dragging {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        let scale = rt.scale();
-                        let px_w = (rt.st.last_width * scale).round() as i32;
-                        let px_h = (rt.st.last_height * scale).round() as i32;
-                        let (nx, ny) = winutil::clamp_to_monitor(
-                            wx + (pt.x - sx),
-                            wy + (pt.y - sy),
-                            px_w,
-                            px_h,
-                        );
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            nx,
-                            ny,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                        return;
-                    }
-                    if !rt.tracking_leave {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        let _ = TrackMouseEvent(&mut tme);
-                        rt.tracking_leave = true;
-                    }
-                    let (dx, dy) = cursor_dips(hwnd, lparam, rt.dpi);
-                    let next = hit_test(&rt.st, dx, dy);
-                    if next != rt.st.hover_idx {
-                        rt.st.hover_idx = next;
-                        rt.invalidate();
-                    }
+            with_app(|rt| {
+                if let Some((sx, sy, wx, wy)) = rt.dragging {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let scale = rt.scale();
+                    let px_w = (rt.st.last_width * scale).round() as i32;
+                    let px_h = (rt.st.last_height * scale).round() as i32;
+                    let (nx, ny) =
+                        winutil::clamp_to_monitor(wx + (pt.x - sx), wy + (pt.y - sy), px_w, px_h);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        nx,
+                        ny,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    rt.follow_dpi();
+                    return;
+                }
+                if !rt.tracking_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    rt.tracking_leave = true;
+                }
+                let (dx, dy) = cursor_dips(hwnd, lparam, rt.dpi);
+                let next = hit_test(&rt.st, dx, dy);
+                if next != rt.st.hover_idx {
+                    rt.st.hover_idx = next;
+                    rt.invalidate();
                 }
             });
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    rt.tracking_leave = false;
-                    if rt.st.hover_idx.is_some() {
-                        rt.st.hover_idx = None;
-                        rt.invalidate();
-                    }
+            with_app(|rt| {
+                rt.tracking_leave = false;
+                if rt.st.hover_idx.is_some() {
+                    rt.st.hover_idx = None;
+                    rt.invalidate();
                 }
             });
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    let (dx, dy) = cursor_dips(hwnd, lparam, rt.dpi);
-                    let hit = hit_test(&rt.st, dx, dy);
-                    if let Some(idx) = hit {
-                        rt.pressed_hit = Some(idx);
-                        if !matches!(
-                            rt.st.hits.get(idx).map(|h| &h.action),
-                            Some(Action::FocusInput)
-                        ) && rt.st.input_focused
-                        {
-                            rt.st.input_focused = false;
-                            rt.invalidate();
-                        }
-                        let _ = SetCapture(hwnd);
-                    } else {
-                        if rt.st.input_focused {
-                            rt.st.input_focused = false;
-                            rt.invalidate();
-                        }
-                        let mut pt = POINT::default();
-                        let mut rc = RECT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        let _ = GetWindowRect(hwnd, &mut rc);
-                        rt.dragging = Some((pt.x, pt.y, rc.left, rc.top));
-                        let _ = SetCapture(hwnd);
+            with_app(|rt| {
+                let (dx, dy) = cursor_dips(hwnd, lparam, rt.dpi);
+                let hit = hit_test(&rt.st, dx, dy);
+                if let Some(idx) = hit {
+                    rt.pressed_hit = Some(idx);
+                    if !matches!(
+                        rt.st.hits.get(idx).map(|h| &h.action),
+                        Some(Action::FocusInput)
+                    ) && rt.st.input_focused
+                    {
+                        rt.st.input_focused = false;
+                        rt.invalidate();
                     }
+                    let _ = SetCapture(hwnd);
+                } else {
+                    if rt.st.input_focused {
+                        rt.st.input_focused = false;
+                        rt.invalidate();
+                    }
+                    let mut pt = POINT::default();
+                    let mut rc = RECT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = GetWindowRect(hwnd, &mut rc);
+                    rt.dragging = Some((pt.x, pt.y, rc.left, rc.top));
+                    let _ = SetCapture(hwnd);
                 }
             });
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    let _ = ReleaseCapture();
-                    if rt.dragging.take().is_some() {
-                        let mut rc = RECT::default();
-                        if GetWindowRect(hwnd, &mut rc).is_ok() {
-                            rt.st.settings.pos_x = Some(rc.left);
-                            rt.st.settings.pos_y = Some(rc.top);
-                            rt.save_settings();
-                        }
-                        let front = GetForegroundWindow();
-                        rt.sync_zorder(front);
-                        return;
+            with_app(|rt| {
+                let _ = ReleaseCapture();
+                if rt.dragging.take().is_some() {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(hwnd, &mut rc).is_ok() {
+                        rt.st.settings.pos_x = Some(rc.left);
+                        rt.st.settings.pos_y = Some(rc.top);
+                        rt.save_settings();
                     }
-                    if let Some(pressed) = rt.pressed_hit.take() {
-                        let (dx, dy) = cursor_dips(hwnd, lparam, rt.dpi);
-                        if hit_test(&rt.st, dx, dy) == Some(pressed) {
-                            if let Some(act) = rt.st.hits.get(pressed).map(|h| h.action.clone()) {
-                                rt.handle_action(act);
-                            }
+                    let front = GetForegroundWindow();
+                    rt.sync_zorder(front);
+                    return;
+                }
+                if let Some(pressed) = rt.pressed_hit.take() {
+                    let (dx, dy) = cursor_dips(hwnd, lparam, rt.dpi);
+                    if hit_test(&rt.st, dx, dy) == Some(pressed) {
+                        if let Some(act) = rt.st.hits.get(pressed).map(|h| h.action.clone()) {
+                            rt.handle_action(act);
                         }
                     }
                 }
@@ -1273,127 +1327,108 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow().as_ref() {
-                    rt.show_tray_menu();
-                }
-            });
+            show_tray_menu(hwnd);
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
-                    rt.st.scroll_y -= delta * 36.0;
-                    rt.st.clamp_scroll();
-                    // Re-evaluate hover under current cursor.
-                    let mut pt = POINT::default();
-                    if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
-                        let scale = rt.scale();
-                        rt.st.hover_idx =
-                            hit_test(&rt.st, pt.x as f32 / scale, pt.y as f32 / scale);
-                    }
-                    rt.invalidate();
+            with_app(|rt| {
+                let delta = ((wparam.0 >> 16) as i16) as f32 / 120.0;
+                rt.st.scroll_y -= delta * 36.0;
+                rt.st.clamp_scroll();
+                // Re-evaluate hover under current cursor.
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() {
+                    let scale = rt.scale();
+                    rt.st.hover_idx = hit_test(&rt.st, pt.x as f32 / scale, pt.y as f32 / scale);
                 }
+                rt.invalidate();
             });
             return LRESULT(0);
         }
         WM_KEYDOWN => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    if !rt.st.input_focused {
-                        return;
+            with_app(|rt| {
+                if !rt.st.input_focused {
+                    return;
+                }
+                let vk = wparam.0 as u16;
+                if vk == VK_RETURN.0 {
+                    rt.handle_action(Action::SubmitInput);
+                } else if vk == VK_ESCAPE.0 {
+                    if !rt.st.active_draft().is_empty() {
+                        rt.st.active_draft_mut().clear();
+                    } else {
+                        rt.st.input_focused = false;
                     }
-                    let vk = wparam.0 as u16;
-                    if vk == VK_RETURN.0 {
-                        rt.handle_action(Action::SubmitInput);
-                    } else if vk == VK_ESCAPE.0 {
-                        if !rt.st.active_draft().is_empty() {
-                            rt.st.active_draft_mut().clear();
-                        } else {
-                            rt.st.input_focused = false;
-                        }
+                    rt.invalidate();
+                } else if vk == VK_BACK.0 {
+                    rt.st.active_draft_mut().pop();
+                    rt.invalidate();
+                } else if vk == VK_V.0 && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 {
+                    if let Some(clip) = winutil::copy_clipboard_text() {
+                        let clean: String = clip.chars().filter(|ch| !ch.is_control()).collect();
+                        rt.st.active_draft_mut().push_str(&clean);
                         rt.invalidate();
-                    } else if vk == VK_BACK.0 {
-                        rt.st.active_draft_mut().pop();
-                        rt.invalidate();
-                    } else if vk == VK_V.0
-                        && (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
-                    {
-                        if let Some(clip) = winutil::copy_clipboard_text() {
-                            let clean: String =
-                                clip.chars().filter(|ch| !ch.is_control()).collect();
-                            rt.st.active_draft_mut().push_str(&clean);
-                            rt.invalidate();
-                        }
                     }
                 }
             });
             return LRESULT(0);
         }
         WM_CHAR => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    if !rt.st.input_focused {
-                        return;
-                    }
-                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                        if !ch.is_control() {
-                            rt.st.active_draft_mut().push(ch);
-                            rt.invalidate();
-                        }
-                    }
+            with_app(|rt| {
+                if !rt.st.input_focused {
+                    return;
                 }
-            });
-            return LRESULT(0);
-        }
-        WM_KILLFOCUS => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    if rt.st.input_focused {
-                        rt.st.input_focused = false;
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if !ch.is_control() {
+                        rt.st.active_draft_mut().push(ch);
                         rt.invalidate();
                     }
                 }
             });
             return LRESULT(0);
         }
-        WM_DPICHANGED => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    rt.dpi = ((wparam.0 & 0xFFFF) as u32).max(96) as f32;
-                    let suggested = &*(lparam.0 as *const RECT);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        suggested.left,
-                        suggested.top,
-                        suggested.right - suggested.left,
-                        suggested.bottom - suggested.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    rt.rt = None;
+        WM_KILLFOCUS => {
+            with_app(|rt| {
+                if rt.st.input_focused {
+                    rt.st.input_focused = false;
                     rt.invalidate();
                 }
             });
             return LRESULT(0);
         }
+        WM_DPICHANGED => {
+            with_app(|rt| {
+                rt.dpi = ((wparam.0 & 0xFFFF) as u32).max(96) as f32;
+                let suggested = &*(lparam.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                rt.rt = None;
+                rt.invalidate();
+            });
+            return LRESULT(0);
+        }
         WM_TIMER => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    match wparam.0 {
-                        TIMER_MINUTE => {
-                            rt.check_reminders();
-                            rt.invalidate();
-                        }
-                        TIMER_DROP => rt.step_drop_timer(),
-                        TIMER_RELOAD_DEBOUNCE => {
-                            let _ = KillTimer(Some(hwnd), TIMER_RELOAD_DEBOUNCE);
-                            rt.reload_external();
-                        }
-                        _ => {}
+            with_app(|rt| match wparam.0 {
+                TIMER_MINUTE => {
+                    if rt.st.data_problem.is_some() {
+                        rt.reload_external();
                     }
+                    rt.check_reminders();
+                    rt.invalidate();
                 }
+                TIMER_DROP => rt.step_drop_timer(),
+                TIMER_RELOAD_DEBOUNCE => {
+                    let _ = KillTimer(Some(hwnd), TIMER_RELOAD_DEBOUNCE);
+                    rt.reload_external();
+                }
+                _ => {}
             });
             return LRESULT(0);
         }
@@ -1403,55 +1438,47 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_FOREGROUND => {
             let front = HWND(wparam.0 as *mut _);
-            APP.with(|c| {
-                if let Some(rt) = c.borrow().as_ref() {
-                    rt.sync_zorder(front);
-                }
+            with_app(|rt| {
+                rt.sync_zorder(front);
             });
             return LRESULT(0);
         }
         WM_APP_UPDATE => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    let taken = rt
-                        .async_box
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.latest_release.take());
-                    if let Some(res) = taken {
-                        match res {
-                            Ok(Some(rel)) => {
-                                rt.st.update_status =
-                                    Some(format!("Update v{} ready", rel.version));
-                                rt.st.update_available = Some(rel);
-                            }
-                            Ok(None) => {
-                                rt.st.update_status =
-                                    Some(format!("Up to date (v{})", env!("CARGO_PKG_VERSION")));
-                            }
-                            Err(_) => {
-                                rt.st.update_status =
-                                    Some("Could not check GitHub releases".into());
-                            }
+            with_app(|rt| {
+                let taken = rt
+                    .async_box
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.latest_release.take());
+                if let Some(res) = taken {
+                    match res {
+                        Ok(Some(rel)) => {
+                            rt.st.update_status = Some(format!("Update v{} ready", rel.version));
+                            rt.st.update_available = Some(rel);
                         }
-                        rt.invalidate();
+                        Ok(None) => {
+                            rt.st.update_status =
+                                Some(format!("Up to date (v{})", env!("CARGO_PKG_VERSION")));
+                        }
+                        Err(_) => {
+                            rt.st.update_status = Some("Could not check GitHub releases".into());
+                        }
                     }
+                    rt.invalidate();
                 }
             });
             return LRESULT(0);
         }
         WM_APP_COMPAT => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    let taken = rt
-                        .async_box
-                        .lock()
-                        .ok()
-                        .and_then(|mut g| g.smooth_compat.take());
-                    if let Some(compat) = taken {
-                        rt.st.compat = compat;
-                        rt.refresh_palette();
-                    }
+            with_app(|rt| {
+                let taken = rt
+                    .async_box
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.smooth_compat.take());
+                if let Some(compat) = taken {
+                    rt.st.compat = compat;
+                    rt.refresh_palette();
                 }
             });
             return LRESULT(0);
@@ -1459,50 +1486,40 @@ unsafe extern "system" fn wnd_proc(
         WM_APP_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
             if ev == WM_LBUTTONUP {
-                APP.with(|c| {
-                    if let Some(rt) = c.borrow_mut().as_mut() {
-                        rt.show_from_tray();
-                    }
+                with_app(|rt| {
+                    rt.show_from_tray();
                 });
             } else if ev == WM_RBUTTONUP {
-                APP.with(|c| {
-                    if let Some(rt) = c.borrow().as_ref() {
-                        rt.show_tray_menu();
-                    }
-                });
+                show_tray_menu(hwnd);
             }
             return LRESULT(0);
         }
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().as_mut() {
-                    match id {
-                        IDM_SHOW => rt.show_from_tray(),
-                        IDM_LAYER_DESKTOP => rt.handle_action(Action::SetLayer(LayerMode::Desktop)),
-                        IDM_LAYER_TOP => rt.handle_action(Action::SetLayer(LayerMode::AlwaysOnTop)),
-                        IDM_STRICT_PAUSE => {
-                            let next = if rt.st.settings.compat_policy
-                                == smooth_life_core::compat::CompatPolicy::StrictPause
-                            {
-                                smooth_life_core::compat::CompatPolicy::Fallback
-                            } else {
-                                smooth_life_core::compat::CompatPolicy::StrictPause
-                            };
-                            rt.handle_action(Action::SetCompatPolicy(next));
-                        }
-                        IDM_RESET_POS => rt.handle_action(Action::ResetPosition),
-                        IDM_CHECK_UPDATE => {
-                            rt.show_from_tray();
-                            rt.handle_action(Action::CheckUpdates);
-                        }
-                        IDM_OPEN_LIFE => rt.handle_action(Action::OpenLifeJson),
-                        IDM_QUIT => {
-                            let _ = DestroyWindow(hwnd);
-                        }
-                        _ => {}
-                    }
+            with_app(|rt| match id {
+                IDM_SHOW => rt.show_from_tray(),
+                IDM_LAYER_DESKTOP => rt.handle_action(Action::SetLayer(LayerMode::Desktop)),
+                IDM_LAYER_TOP => rt.handle_action(Action::SetLayer(LayerMode::AlwaysOnTop)),
+                IDM_STRICT_PAUSE => {
+                    let next = if rt.st.settings.compat_policy
+                        == smooth_life_core::compat::CompatPolicy::StrictPause
+                    {
+                        smooth_life_core::compat::CompatPolicy::Fallback
+                    } else {
+                        smooth_life_core::compat::CompatPolicy::StrictPause
+                    };
+                    rt.handle_action(Action::SetCompatPolicy(next));
                 }
+                IDM_RESET_POS => rt.handle_action(Action::ResetPosition),
+                IDM_CHECK_UPDATE => {
+                    rt.show_from_tray();
+                    rt.handle_action(Action::CheckUpdates);
+                }
+                IDM_OPEN_LIFE => rt.handle_action(Action::OpenLifeJson),
+                IDM_QUIT => {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                _ => {}
             });
             return LRESULT(0);
         }
@@ -1511,11 +1528,9 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
-            APP.with(|c| {
-                if let Some(rt) = c.borrow_mut().take() {
-                    rt.remove_tray_icon();
-                }
-            });
+            with_app(|rt| rt.remove_tray_icon());
+            // Let go of the state before the program ends, and not while it is still borrowed.
+            drop(APP.with(|c| c.try_borrow_mut().ok().and_then(|mut app| app.take())));
             PostQuitMessage(0);
             return LRESULT(0);
         }

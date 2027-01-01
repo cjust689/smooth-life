@@ -3,9 +3,9 @@
 //! and gentle reminders. Backed by a single atomic `life.json` file.
 
 use crate::date::{minutes, Date, DAY};
+use crate::posts::{BufferSyncMeta, SocialPost};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
 
 const KEEP_DAYS: i64 = 120;
 pub const STREAK_THRESHOLD: f32 = 0.70;
@@ -51,6 +51,9 @@ pub struct HabitDef {
     pub unit: String,
     pub icon: String,
     pub enabled: bool,
+    /// Fields written by another app or a newer version. Kept as they are.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for HabitDef {
@@ -63,6 +66,7 @@ impl Default for HabitDef {
             unit: String::new(),
             icon: String::new(),
             enabled: true,
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -83,6 +87,7 @@ pub fn default_habits() -> Vec<HabitDef> {
             unit: unit.into(),
             icon: icon.into(),
             enabled: true,
+            extra: BTreeMap::new(),
         };
     vec![
         item("water", "Water", HabitGroup::Body, 8, "glasses", "water"),
@@ -103,6 +108,9 @@ pub struct DayLog {
     pub logged_at: BTreeMap<String, i64>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Fields written by another app or a newer version. Kept as they are.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +200,9 @@ pub struct Project {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
     pub updated_at: i64,
+    /// Fields written by another app or a newer version. Kept as they are.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Project {
@@ -238,6 +249,9 @@ pub struct LifeTask {
     pub created_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<i64>,
+    /// Fields written by another app or a newer version. Kept as they are.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl LifeTask {
@@ -270,6 +284,9 @@ pub struct FollowUp {
     pub created_at: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<i64>,
+    /// Fields written by another app or a newer version. Kept as they are.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl FollowUp {
@@ -330,6 +347,13 @@ pub struct LifeData {
     pub projects: Vec<Project>,
     pub tasks: Vec<LifeTask>,
     pub followups: Vec<FollowUp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buffer: Option<BufferSyncMeta>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub posts: Vec<SocialPost>,
+    /// Fields written by another app or a newer version. Kept as they are.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for LifeData {
@@ -341,6 +365,9 @@ impl Default for LifeData {
             projects: vec![],
             tasks: vec![],
             followups: vec![],
+            buffer: None,
+            posts: vec![],
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -358,19 +385,6 @@ impl LifeData {
                 h.target = 1;
             }
         }
-    }
-
-    pub fn load(path: &Path) -> Self {
-        let mut data: Self = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        data.ensure_defaults();
-        data
-    }
-
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        crate::save_json_atomic(path, self)
     }
 
     pub fn enabled_habits(&self) -> impl Iterator<Item = &HabitDef> {
@@ -550,6 +564,7 @@ impl LifeData {
                 .filter(|s| !s.is_empty()),
             link: link.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             updated_at: now,
+            extra: BTreeMap::new(),
         });
         Some(id)
     }
@@ -722,6 +737,7 @@ impl LifeData {
             link,
             created_at: now,
             completed_at: None,
+            extra: BTreeMap::new(),
         });
         Some(id)
     }
@@ -759,6 +775,7 @@ impl LifeData {
             link: link.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             created_at: now,
             completed_at: None,
+            extra: BTreeMap::new(),
         });
         Some(id)
     }
@@ -895,6 +912,7 @@ impl LifeData {
             source: source.into(),
             created_at: now,
             completed_at: None,
+            extra: BTreeMap::new(),
         });
         Some(id)
     }
